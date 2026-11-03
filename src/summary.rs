@@ -1,0 +1,665 @@
+// SPDX-License-Identifier: MIT OR BSD-3-Clause
+// Copyright (c) 2026 Piotr Błażejewicz and contributors
+
+use crate::{AcceleratorPhase, MarkerIntervalSummary, PlatformMetadata, SummarySample};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct StatSummary<T> {
+    pub min: T,
+    pub median: T,
+    pub p90: T,
+    pub max: T,
+}
+
+pub fn calc_f64_stats(mut values: Vec<f64>) -> Option<StatSummary<f64>> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = values.len();
+    let min = values[0];
+    let max = values[n - 1];
+    let median = values[n * 50 / 100];
+    let p90 = values[n * 90 / 100];
+    Some(StatSummary {
+        min,
+        median,
+        p90,
+        max,
+    })
+}
+
+pub fn calc_f32_stats(mut values: Vec<f32>) -> Option<StatSummary<f32>> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = values.len();
+    let min = values[0];
+    let max = values[n - 1];
+    let median = values[n * 50 / 100];
+    let p90 = values[n * 90 / 100];
+    Some(StatSummary {
+        min,
+        median,
+        p90,
+        max,
+    })
+}
+
+pub fn calc_u32_stats(mut values: Vec<u32>) -> Option<StatSummary<u32>> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let n = values.len();
+    let min = values[0];
+    let max = values[n - 1];
+    let median = values[n * 50 / 100];
+    let p90 = values[n * 90 / 100];
+    Some(StatSummary {
+        min,
+        median,
+        p90,
+        max,
+    })
+}
+
+/// Helper to identify terminal end-of-phase markers (e.g., gen-end, done, stop).
+pub fn is_end_marker(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    lower.ends_with("-end")
+        || lower.ends_with("_end")
+        || lower.ends_with(".end")
+        || lower.ends_with(" end")
+        || lower == "stop"
+        || lower == "done"
+        || lower == "finish"
+        || lower == "exit"
+        || lower == "complete"
+}
+
+/// Statistical accumulator computing min, median, p90, max percentiles across hardware metrics.
+#[derive(Debug, Default)]
+pub struct SummaryAccumulator {
+    pub samples: Vec<SummarySample>,
+    pub power_watts: Vec<f64>,
+    pub fan_rpms: Vec<u32>,
+    pub cpu_total: Vec<f32>,
+    pub cpu_big: Vec<f32>,
+    pub cpu_little: Vec<f32>,
+    pub gpu_duty: Vec<f32>,
+    pub ram_available_gb: Vec<f64>,
+    pub disk_read_mb_s: Vec<f64>,
+    pub disk_write_mb_s: Vec<f64>,
+    pub disk_util_pct: Vec<f32>,
+    pub net_rx_mb_s: Vec<f64>,
+    pub net_tx_mb_s: Vec<f64>,
+    pub temps: BTreeMap<String, Vec<f32>>,
+    pub prompt_tps: Vec<f32>,
+    pub decode_tps: Vec<f32>,
+    pub markers: Vec<(String, usize)>,
+    pub total_samples: usize,
+    pub accelerator_active_samples: usize,
+    pub accelerator_active_and_tracked_busy_samples: usize,
+}
+
+impl SummaryAccumulator {
+    pub fn record_sample(&mut self, s: &SummarySample) {
+        let sample_idx = self.total_samples;
+        self.total_samples += 1;
+        self.samples.push(s.clone());
+
+        if let Some(ref m) = s.marker {
+            self.markers.push((m.clone(), sample_idx));
+        }
+
+        if let Some(w) = s.power_w {
+            self.power_watts.push(w);
+        }
+        if let Some(rpm) = s.fan_rpm {
+            self.fan_rpms.push(rpm);
+        }
+        self.cpu_total.push(s.cpu_total_pct);
+        self.cpu_big.push(s.cpu_big_pct);
+        self.cpu_little.push(s.cpu_little_pct);
+        if let Some(duty) = s.gpu_duty_pct {
+            self.gpu_duty.push(duty);
+        }
+        self.ram_available_gb.push(s.ram_available_gb);
+        self.disk_read_mb_s.push(s.disk_read_mb_s);
+        self.disk_write_mb_s.push(s.disk_write_mb_s);
+        self.disk_util_pct.push(s.disk_util_pct);
+        self.net_rx_mb_s.push(s.net_rx_mb_s);
+        self.net_tx_mb_s.push(s.net_tx_mb_s);
+
+        for (zone, temp) in &s.temps {
+            self.temps
+                .entry(zone.clone())
+                .or_default()
+                .push(*temp);
+        }
+
+        if let Some(tps) = s.prompt_tps {
+            if tps > 0.0 {
+                self.prompt_tps.push(tps);
+            }
+        }
+        if let Some(tps) = s.decode_tps {
+            if tps > 0.0 {
+                self.decode_tps.push(tps);
+            }
+        }
+
+        if s.accelerator_active {
+            self.accelerator_active_samples += 1;
+            if s.tracked_proc_busy {
+                self.accelerator_active_and_tracked_busy_samples += 1;
+            }
+        }
+    }
+
+    pub fn active_accelerator_share_pct(&self) -> f64 {
+        if self.total_samples == 0 {
+            0.0
+        } else {
+            (self.accelerator_active_samples as f64 / self.total_samples as f64) * 100.0
+        }
+    }
+
+    pub fn coactive_share_pct(&self) -> f64 {
+        if self.total_samples == 0 {
+            0.0
+        } else {
+            (self.accelerator_active_and_tracked_busy_samples as f64 / self.total_samples as f64)
+                * 100.0
+        }
+    }
+
+    pub fn compute_marker_intervals(&self) -> Vec<MarkerIntervalSummary> {
+        let mut intervals = Vec::new();
+        if self.markers.is_empty() {
+            return intervals;
+        }
+
+        let mut cur_start = self.markers[0].1;
+
+        for i in 0..self.markers.len() {
+            let (m_curr_label, _) = &self.markers[i];
+            let (next_label, next_idx, is_next_end) = if i + 1 < self.markers.len() {
+                let (next_l, next_s) = &self.markers[i + 1];
+                (next_l.as_str(), *next_s, is_end_marker(next_l))
+            } else {
+                ("STREAM_END", self.samples.len(), false)
+            };
+
+            let start_idx = cur_start.min(self.samples.len());
+            let end_idx = if is_next_end
+                || (next_idx < self.samples.len()
+                    && self.samples[next_idx].accelerator_phase == AcceleratorPhase::TokenGeneration
+                    && (next_idx + 1 >= self.samples.len()
+                        || self.samples[next_idx + 1].accelerator_phase
+                            != AcceleratorPhase::TokenGeneration))
+            {
+                (next_idx + 1).min(self.samples.len())
+            } else {
+                next_idx.min(self.samples.len())
+            };
+
+            cur_start = end_idx;
+
+            let slice = if start_idx < self.samples.len() && end_idx > start_idx {
+                &self.samples[start_idx..end_idx]
+            } else {
+                &[]
+            };
+
+            if slice.is_empty() {
+                continue;
+            }
+
+            let active_count = slice
+                .iter()
+                .filter(|s| s.accelerator_phase != AcceleratorPhase::Idle)
+                .count();
+
+            if next_label == "STREAM_END" && is_end_marker(m_curr_label) && active_count == 0 {
+                continue;
+            }
+
+            let duration_secs: f64 = slice.iter().map(|s| s.interval_secs).sum();
+            let slice_len = slice.len();
+
+            let slice_power: Vec<f64> = slice.iter().filter_map(|s| s.power_w).collect();
+            let median_power_w = calc_f64_stats(slice_power).map(|st| st.median);
+
+            let accelerator_active_pct = if slice_len > 0 {
+                (active_count as f64 / slice_len as f64) * 100.0
+            } else {
+                0.0
+            };
+
+            let slice_big: Vec<f32> = slice.iter().map(|s| s.cpu_big_pct).collect();
+            let median_cpu_big_pct = calc_f32_stats(slice_big).map(|st| st.median).unwrap_or(0.0);
+
+            let slice_little: Vec<f32> = slice.iter().map(|s| s.cpu_little_pct).collect();
+            let median_cpu_little_pct = calc_f32_stats(slice_little)
+                .map(|st| st.median)
+                .unwrap_or(0.0);
+
+            let prompt_tokens = slice
+                .iter()
+                .map(|s| s.prompt_tokens_processed)
+                .max()
+                .unwrap_or(0);
+            let decoded_tokens = slice.iter().map(|s| s.tokens_decoded).max().unwrap_or(0);
+            let prompt_tps = slice
+                .iter()
+                .filter_map(|s| s.prompt_tps)
+                .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let decode_tps = slice
+                .iter()
+                .filter_map(|s| s.decode_tps)
+                .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+            intervals.push(MarkerIntervalSummary {
+                start_marker: m_curr_label.clone(),
+                end_marker: next_label.to_string(),
+                duration_secs,
+                samples_count: slice_len,
+                median_power_w,
+                accelerator_active_pct,
+                median_cpu_big_pct,
+                median_cpu_little_pct,
+                prompt_tokens,
+                decoded_tokens,
+                prompt_tps,
+                decode_tps,
+            });
+        }
+
+        intervals
+    }
+
+    pub fn format_report(
+        &self,
+        meta: &PlatformMetadata,
+        active_threshold_pct: f32,
+        elapsed_secs: f64,
+    ) -> String {
+        if self.total_samples == 0 {
+            return "No telemetry samples collected for summary.\n".to_string();
+        }
+
+        let mut out = String::new();
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "================================================================================"
+        );
+        let _ = writeln!(
+            out,
+            "                       {} RUN SUMMARY REPORT",
+            meta.binary_name.to_uppercase()
+        );
+        let _ = writeln!(
+            out,
+            "================================================================================"
+        );
+        let _ = writeln!(
+            out,
+            "Duration / Samples : {} samples (~{:.1}s)",
+            self.total_samples, elapsed_secs
+        );
+        let _ = writeln!(
+            out,
+            "Active {} Share: {:.1}% ({}/{} samples)",
+            meta.accelerator_name,
+            self.active_accelerator_share_pct(),
+            self.accelerator_active_samples,
+            self.total_samples
+        );
+        let _ = writeln!(
+            out,
+            "Co-Activity Share  : {:.1}% ({} active while tracked proc >= {:.1}% CPU)",
+            self.coactive_share_pct(),
+            meta.accelerator_name,
+            active_threshold_pct
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{:<28} {:>10} {:>10} {:>10} {:>10}",
+            "METRIC", "MIN", "MEDIAN", "P90", "MAX"
+        );
+        let _ = writeln!(
+            out,
+            "────────────────────────────────────────────────────────────────────────────────"
+        );
+
+        let print_f64_row = |out: &mut String, name: &str, data: &[f64], unit: &str| {
+            if let Some(st) = calc_f64_stats(data.to_vec()) {
+                let label = if unit.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{} ({})", name, unit)
+                };
+                let _ = writeln!(
+                    out,
+                    "{:<28} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
+                    label, st.min, st.median, st.p90, st.max
+                );
+            }
+        };
+
+        let print_f32_row = |out: &mut String, name: &str, data: &[f32], unit: &str| {
+            if let Some(st) = calc_f32_stats(data.to_vec()) {
+                let label = if unit.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{} ({})", name, unit)
+                };
+                let _ = writeln!(
+                    out,
+                    "{:<28} {:>10.1} {:>10.1} {:>10.1} {:>10.1}",
+                    label, st.min, st.median, st.p90, st.max
+                );
+            }
+        };
+
+        let print_u32_row = |out: &mut String, name: &str, data: &[u32], unit: &str| {
+            if let Some(st) = calc_u32_stats(data.to_vec()) {
+                let label = if unit.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{} ({})", name, unit)
+                };
+                let _ = writeln!(
+                    out,
+                    "{:<28} {:>10} {:>10} {:>10} {:>10}",
+                    label, st.min, st.median, st.p90, st.max
+                );
+            }
+        };
+
+        print_f64_row(&mut out, "Board Power", &self.power_watts, "W");
+        print_u32_row(&mut out, "Fan Speed", &self.fan_rpms, "RPM");
+        print_f32_row(&mut out, "CPU Total Load", &self.cpu_total, "%");
+        print_f32_row(&mut out, "  Big Cores Load", &self.cpu_big, "%");
+        print_f32_row(&mut out, "  Little Cores Load", &self.cpu_little, "%");
+        print_f32_row(&mut out, "GPU Active Duty", &self.gpu_duty, "%");
+        print_f64_row(&mut out, "RAM Available", &self.ram_available_gb, "GB");
+        print_f64_row(&mut out, "Disk Read", &self.disk_read_mb_s, "MB/s");
+        print_f64_row(&mut out, "Disk Write", &self.disk_write_mb_s, "MB/s");
+        print_f32_row(&mut out, "Disk Active Util", &self.disk_util_pct, "%");
+        print_f64_row(&mut out, "Network RX", &self.net_rx_mb_s, "MB/s");
+        print_f64_row(&mut out, "Network TX", &self.net_tx_mb_s, "MB/s");
+        print_f32_row(&mut out, "Token Generation TPS", &self.decode_tps, "tok/s");
+
+        if !self.temps.is_empty() {
+            let _ = writeln!(out, "Thermals:");
+            for (zone, vals) in &self.temps {
+                print_f32_row(&mut out, &format!("  {}", zone), vals, "°C");
+            }
+        }
+
+        let intervals = self.compute_marker_intervals();
+        if !intervals.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "MARKER PHASES & INTERVAL PROFILING:");
+            let _ = writeln!(
+                out,
+                "────────────────────────────────────────────────────────────────────────────────"
+            );
+            for inv in intervals {
+                let power_str = inv
+                    .median_power_w
+                    .map(|p| format!("{:.2} W", p))
+                    .unwrap_or_else(|| "N/A".to_string());
+                let _ = writeln!(
+                    out,
+                    "  \"{}\" → \"{}\" ({:.1}s, {} samples):",
+                    inv.start_marker, inv.end_marker, inv.duration_secs, inv.samples_count
+                );
+                let _ = writeln!(
+                    out,
+                    "    Overall : Power: median {} | {} Active: {:5.1}% | CPU: Big {:4.1}%, Little {:4.1}%",
+                    power_str,
+                    meta.accelerator_name,
+                    inv.accelerator_active_pct,
+                    inv.median_cpu_big_pct,
+                    inv.median_cpu_little_pct
+                );
+                if inv.decoded_tokens > 0 {
+                    let tps_str = inv
+                        .decode_tps
+                        .map(|t| format!("{:.1} tok/s", t))
+                        .unwrap_or_else(|| "-".to_string());
+                    let _ = writeln!(
+                        out,
+                        "    Tokens  : Decoded: {} tokens (speed: {})",
+                        inv.decoded_tokens, tps_str
+                    );
+                }
+            }
+        }
+
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_META: PlatformMetadata = PlatformMetadata {
+        binary_name: "test-ai",
+        board_name: "Test Board",
+        description: "Test",
+        version: "1.0.0",
+        default_idle_baseline_w: 10.0,
+        default_stream_interval_ms: 200,
+        mcp_server_name: "test-ai",
+        mcp_scheme: "test",
+        default_mark_file: "/tmp/test.mark",
+        accelerator_name: "NPU",
+    };
+
+    #[test]
+    fn test_calc_stats_functions() {
+        let f64_vals = vec![1.0, 5.0, 10.0, 20.0, 100.0];
+        let st_f64 = calc_f64_stats(f64_vals).unwrap();
+        assert_eq!(st_f64.min, 1.0);
+        assert_eq!(st_f64.median, 10.0);
+        assert_eq!(st_f64.p90, 100.0);
+        assert_eq!(st_f64.max, 100.0);
+
+        let f32_vals = vec![10.0, 20.0, 30.0];
+        let st_f32 = calc_f32_stats(f32_vals).unwrap();
+        assert_eq!(st_f32.min, 10.0);
+        assert_eq!(st_f32.median, 20.0);
+        assert_eq!(st_f32.max, 30.0);
+
+        let u32_vals = vec![100, 200, 300, 400];
+        let st_u32 = calc_u32_stats(u32_vals).unwrap();
+        assert_eq!(st_u32.min, 100);
+        assert_eq!(st_u32.median, 300);
+        assert_eq!(st_u32.max, 400);
+
+        assert_eq!(calc_f64_stats(vec![]), None);
+    }
+
+    #[test]
+    fn test_is_end_marker() {
+        assert!(is_end_marker("gen-end"));
+        assert!(is_end_marker("task_end"));
+        assert!(is_end_marker("step.end"));
+        assert!(is_end_marker("phase end"));
+        assert!(is_end_marker("stop"));
+        assert!(is_end_marker("done"));
+        assert!(is_end_marker("finish"));
+        assert!(is_end_marker("exit"));
+        assert!(is_end_marker("complete"));
+
+        assert!(!is_end_marker("gen-start"));
+        assert!(!is_end_marker("running"));
+        assert!(!is_end_marker("prefill"));
+    }
+
+    #[test]
+    fn test_summary_accumulator_recording_and_report() {
+        let mut acc = SummaryAccumulator::default();
+
+        let s1 = SummarySample {
+            interval_secs: 0.2,
+            power_w: Some(12.5),
+            fan_rpm: Some(2500),
+            cpu_total_pct: 45.0,
+            cpu_big_pct: 60.0,
+            cpu_little_pct: 30.0,
+            gpu_duty_pct: Some(15.0),
+            ram_available_gb: 12.0,
+            disk_read_mb_s: 1.5,
+            disk_write_mb_s: 0.5,
+            disk_util_pct: 10.0,
+            net_rx_mb_s: 0.2,
+            net_tx_mb_s: 0.1,
+            temps: vec![("Core".to_string(), 42.0)],
+            accelerator_active: true,
+            accelerator_phase: AcceleratorPhase::PromptProcessing,
+            is_heuristic: false,
+            prompt_tokens_processed: 100,
+            tokens_decoded: 0,
+            completed_task_tokens: None,
+            prompt_tps: Some(120.0),
+            decode_tps: None,
+            tracked_proc_busy: true,
+            marker: Some("prefill_start".to_string()),
+        };
+
+        let s2 = SummarySample {
+            interval_secs: 0.2,
+            power_w: Some(14.0),
+            fan_rpm: Some(2600),
+            cpu_total_pct: 55.0,
+            cpu_big_pct: 70.0,
+            cpu_little_pct: 40.0,
+            gpu_duty_pct: Some(20.0),
+            ram_available_gb: 11.8,
+            disk_read_mb_s: 0.1,
+            disk_write_mb_s: 0.1,
+            disk_util_pct: 2.0,
+            net_rx_mb_s: 0.1,
+            net_tx_mb_s: 0.1,
+            temps: vec![("Core".to_string(), 45.0)],
+            accelerator_active: true,
+            accelerator_phase: AcceleratorPhase::TokenGeneration,
+            is_heuristic: false,
+            prompt_tokens_processed: 100,
+            tokens_decoded: 30,
+            completed_task_tokens: None,
+            prompt_tps: None,
+            decode_tps: Some(25.0),
+            tracked_proc_busy: true,
+            marker: Some("gen_start".to_string()),
+        };
+
+        let s3 = SummarySample {
+            interval_secs: 0.2,
+            power_w: Some(11.0),
+            fan_rpm: Some(2400),
+            cpu_total_pct: 5.0,
+            cpu_big_pct: 5.0,
+            cpu_little_pct: 5.0,
+            gpu_duty_pct: Some(0.0),
+            ram_available_gb: 12.5,
+            disk_read_mb_s: 0.0,
+            disk_write_mb_s: 0.0,
+            disk_util_pct: 0.0,
+            net_rx_mb_s: 0.0,
+            net_tx_mb_s: 0.0,
+            temps: vec![("Core".to_string(), 38.0)],
+            accelerator_active: false,
+            accelerator_phase: AcceleratorPhase::Idle,
+            is_heuristic: false,
+            prompt_tokens_processed: 100,
+            tokens_decoded: 30,
+            completed_task_tokens: Some(30),
+            prompt_tps: None,
+            decode_tps: None,
+            tracked_proc_busy: false,
+            marker: Some("done".to_string()),
+        };
+
+        acc.record_sample(&s1);
+        acc.record_sample(&s2);
+        acc.record_sample(&s3);
+
+        assert_eq!(acc.total_samples, 3);
+        assert_eq!(acc.accelerator_active_samples, 2);
+        assert!((acc.active_accelerator_share_pct() - 66.666).abs() < 0.1);
+        assert!((acc.coactive_share_pct() - 66.666).abs() < 0.1);
+
+        let report = acc.format_report(&TEST_META, 50.0, 0.6);
+        assert!(report.contains("TEST-AI RUN SUMMARY REPORT"));
+        assert!(report.contains("Board Power (W)"));
+        assert!(report.contains("Fan Speed (RPM)"));
+        assert!(report.contains("CPU Total Load (%)"));
+        assert!(report.contains("Active NPU Share"));
+        assert!(report.contains("MARKER PHASES & INTERVAL PROFILING"));
+    }
+
+    #[test]
+    fn test_summary_empty_report() {
+        let acc = SummaryAccumulator::default();
+        let report = acc.format_report(&TEST_META, 50.0, 0.0);
+        assert!(report.contains("No telemetry samples collected"));
+        assert_eq!(acc.active_accelerator_share_pct(), 0.0);
+        assert_eq!(acc.coactive_share_pct(), 0.0);
+        assert!(acc.compute_marker_intervals().is_empty());
+    }
+
+    #[test]
+    fn test_summary_marker_intervals_computation() {
+        let mut acc = SummaryAccumulator::default();
+        let s1 = SummarySample {
+            interval_secs: 0.1,
+            power_w: Some(15.0),
+            cpu_big_pct: 80.0,
+            cpu_little_pct: 40.0,
+            accelerator_active: true,
+            accelerator_phase: AcceleratorPhase::PromptProcessing,
+            prompt_tokens_processed: 512,
+            tokens_decoded: 0,
+            marker: Some("req_start".to_string()),
+            ..Default::default()
+        };
+        let s2 = SummarySample {
+            interval_secs: 0.2,
+            power_w: Some(16.0),
+            cpu_big_pct: 70.0,
+            cpu_little_pct: 35.0,
+            accelerator_active: true,
+            accelerator_phase: AcceleratorPhase::TokenGeneration,
+            prompt_tokens_processed: 512,
+            tokens_decoded: 128,
+            decode_tps: Some(30.0),
+            marker: Some("req_end".to_string()),
+            ..Default::default()
+        };
+        acc.record_sample(&s1);
+        acc.record_sample(&s2);
+
+        let intervals = acc.compute_marker_intervals();
+        assert_eq!(intervals.len(), 1);
+        assert_eq!(intervals[0].start_marker, "req_start");
+        assert_eq!(intervals[0].end_marker, "req_end");
+        assert_eq!(intervals[0].samples_count, 2);
+        assert_eq!(intervals[0].prompt_tokens, 512);
+        assert_eq!(intervals[0].decoded_tokens, 128);
+        assert_eq!(intervals[0].decode_tps, Some(30.0));
+    }
+}

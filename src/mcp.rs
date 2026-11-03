@@ -1,0 +1,790 @@
+// SPDX-License-Identifier: MIT OR BSD-3-Clause
+// Copyright (c) 2026 Piotr Błażejewicz and contributors
+
+use crate::{EdgePlatform, TickContext};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Handle a single MCP JSON-RPC 2.0 request and return an optional JSON-RPC response.
+/// Notifications (requests without an `id`) return `None`.
+pub fn handle_mcp_request<P: EdgePlatform>(
+    platform: &mut P,
+    req: &Value,
+    mark_file: Option<&str>,
+) -> Option<Value> {
+    let id = req.get("id")?.clone();
+    let method = req
+        .get("method")
+        .and_then(|m| m.as_str())
+        .unwrap_or_default();
+    let meta = platform.metadata().clone();
+
+    match method {
+        "initialize" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": { "subscribe": false, "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": meta.mcp_server_name,
+                    "version": meta.version
+                }
+            }
+        })),
+        "ping" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        })),
+        "tools/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "get_ai_diagnostics",
+                        "description": format!(
+                            "Get synthesized AI-focused board health diagnostics, active bottlenecks, {} inference status, thermal headroom, and tuning recommendations for {}.",
+                            meta.accelerator_name, meta.board_name
+                        ),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {},
+                            "required": []
+                        }
+                    },
+                    {
+                        "name": "get_telemetry_snapshot",
+                        "description": format!(
+                            "Capture a complete 1:1 hardware telemetry snapshot across CPU clusters, {}, GPU, RAM, Storage, Network, and Thermals for {}.",
+                            meta.accelerator_name, meta.board_name
+                        ),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "include_raw_thermals": {
+                                    "type": "boolean",
+                                    "description": "Whether to retain raw sensor zones in the response."
+                                }
+                            },
+                            "required": []
+                        }
+                    },
+                    {
+                        "name": "get_hardware_schema",
+                        "description": format!(
+                            "Return the self-describing JSON schema and hardware unit dictionary for {}.",
+                            meta.binary_name
+                        ),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {},
+                            "required": []
+                        }
+                    },
+                    {
+                        "name": "inject_stream_marker",
+                        "description": "Write a phase/task marker into the marker file to bracket benchmark intervals.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "marker": {
+                                    "type": "string",
+                                    "description": "Marker label (e.g. 'prefill_start', 'decode_phase', 'stress_end')."
+                                }
+                            },
+                            "required": ["marker"]
+                        }
+                    }
+                ]
+            }
+        })),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+            let tool_name = params
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or_default();
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            match tool_name {
+                "get_ai_diagnostics" => {
+                    let ctx = TickContext::default();
+                    let snap = platform.collect_snapshot(&ctx);
+                    let diag = platform.extract_diagnostics(&snap);
+
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+
+                    let payload = json!({
+                        "timestamp_unix_ms": now_ms,
+                        "board": meta.board_name,
+                        "ai_diagnostics": diag,
+                    });
+                    let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": false
+                        }
+                    }))
+                }
+                "get_telemetry_snapshot" => {
+                    let ctx = TickContext::default();
+                    let snap = platform.collect_snapshot(&ctx);
+                    let text = serde_json::to_string_pretty(&snap).unwrap_or_default();
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": false
+                        }
+                    }))
+                }
+                "get_hardware_schema" => {
+                    let schema = platform.schema_json();
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": schema }],
+                            "isError": false
+                        }
+                    }))
+                }
+                "inject_stream_marker" => {
+                    let marker = args
+                        .get("marker")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let path_str = mark_file.unwrap_or(meta.default_mark_file);
+                    let resolved = crate::file_cache::resolve_sysfs_path(path_str);
+                    match std::fs::write(&resolved, format!("{}\n", marker)) {
+                        Ok(_) => Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": format!("Marker '{}' written to {}", marker, resolved.display())
+                                }],
+                                "isError": false
+                            }
+                        })),
+                        Err(e) => Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": format!("Failed to write marker: {}", e)
+                                }],
+                                "isError": true
+                            }
+                        })),
+                    }
+                }
+                other => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("Unknown tool: {}", other)
+                    }
+                })),
+            }
+        }
+        "resources/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "resources": [
+                    {
+                        "uri": format!("{}://diagnostics/live", meta.mcp_scheme),
+                        "name": format!("{} Live AI Diagnostics", meta.board_name),
+                        "mimeType": "application/json",
+                        "description": "High-level AI diagnostic status, bottleneck flags, and tuning recommendations."
+                    },
+                    {
+                        "uri": format!("{}://telemetry/snapshot", meta.mcp_scheme),
+                        "name": format!("{} Full Hardware Telemetry Snapshot", meta.board_name),
+                        "mimeType": "application/json",
+                        "description": "Complete hardware telemetry snapshot."
+                    },
+                    {
+                        "uri": format!("{}://telemetry/schema", meta.mcp_scheme),
+                        "name": format!("{} Telemetry Schema Dictionary", meta.board_name),
+                        "mimeType": "application/json",
+                        "description": "Self-describing field definitions and units."
+                    }
+                ]
+            }
+        })),
+        "resources/read" => {
+            let uri = req
+                .get("params")
+                .and_then(|p| p.get("uri"))
+                .and_then(|u| u.as_str())
+                .unwrap_or_default();
+
+            let diag_uri = format!("{}://diagnostics/live", meta.mcp_scheme);
+            let snap_uri = format!("{}://telemetry/snapshot", meta.mcp_scheme);
+            let schema_uri = format!("{}://telemetry/schema", meta.mcp_scheme);
+
+            if uri == diag_uri {
+                let ctx = TickContext::default();
+                let snap = platform.collect_snapshot(&ctx);
+                let diag = platform.extract_diagnostics(&snap);
+                let text = serde_json::to_string_pretty(&diag).unwrap_or_default();
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": text
+                        }]
+                    }
+                }))
+            } else if uri == snap_uri {
+                let ctx = TickContext::default();
+                let snap = platform.collect_snapshot(&ctx);
+                let text = serde_json::to_string_pretty(&snap).unwrap_or_default();
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": text
+                        }]
+                    }
+                }))
+            } else if uri == schema_uri {
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": platform.schema_json()
+                        }]
+                    }
+                }))
+            } else {
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": format!("Unknown resource URI: {}", uri)
+                    }
+                }))
+            }
+        }
+        _ => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {}", method)
+            }
+        })),
+    }
+}
+
+/// Run headless MCP server over stdio (newline-delimited JSON-RPC 2.0).
+pub fn run_mcp_stdio<P: EdgePlatform>(platform: &mut P, mark_file: Option<&str>) {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(req) => {
+                if let Some(resp) = handle_mcp_request(platform, &req, mark_file) {
+                    if let Ok(serialized) = serde_json::to_string(&resp) {
+                        let _ = writeln!(stdout, "{}", serialized);
+                        let _ = stdout.flush();
+                    }
+                }
+            }
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: {}", e)
+                    }
+                });
+                if let Ok(serialized) = serde_json::to_string(&err_resp) {
+                    let _ = writeln!(stdout, "{}", serialized);
+                    let _ = stdout.flush();
+                }
+            }
+        }
+    }
+}
+
+/// Handle a single incoming HTTP connection for MCP JSON-RPC, status, or SSE stream.
+pub fn handle_http_connection<P: EdgePlatform>(
+    mut stream: TcpStream,
+    platform: &mut P,
+    stream_interval_ms: u64,
+    mark_file: Option<&str>,
+) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(stream.try_clone()?);
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(());
+    }
+
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return Ok(());
+    }
+    let method = parts[0];
+    let path = parts[1];
+
+    let mut content_length = 0usize;
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header)? == 0 || header == "\r\n" || header == "\n" {
+            break;
+        }
+        let lower = header.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("content-length:") {
+            content_length = rest.trim().parse::<usize>().unwrap_or(0);
+        }
+    }
+
+    if method == "OPTIONS" {
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n\r\n";
+        stream.write_all(resp.as_bytes())?;
+        return Ok(());
+    }
+
+    if method == "GET" && (path == "/health" || path == "/status") {
+        let ctx = TickContext::default();
+        let snap = platform.collect_snapshot(&ctx);
+        let diag = platform.extract_diagnostics(&snap);
+        let meta = platform.metadata();
+        let body = serde_json::to_string(&json!({
+            "status": "ok",
+            "version": meta.version,
+            "ai_diagnostics": diag
+        }))
+        .unwrap_or_default();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(header.as_bytes())?;
+        stream.write_all(body.as_bytes())?;
+        return Ok(());
+    }
+
+    if method == "GET" && (path.starts_with("/sse") || path.starts_with("/mcp/stream")) {
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+        stream.write_all(header.as_bytes())?;
+        stream.flush()?;
+
+        let interval_ms = stream_interval_ms.max(50);
+        loop {
+            let ctx = TickContext::default();
+            let snap = platform.collect_snapshot(&ctx);
+            let event_payload = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/telemetry",
+                "params": snap
+            });
+            let data = serde_json::to_string(&event_payload).unwrap_or_default();
+            let frame = format!("event: telemetry\ndata: {}\n\n", data);
+            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(interval_ms));
+        }
+        return Ok(());
+    }
+
+    if method == "POST" {
+        let mut body_buf = vec![0u8; content_length.min(1024 * 1024)];
+        reader.read_exact(&mut body_buf)?;
+        let body_str = String::from_utf8_lossy(&body_buf);
+        let resp_val = match serde_json::from_str::<Value>(&body_str) {
+            Ok(req) => handle_mcp_request(platform, &req, mark_file)
+                .unwrap_or_else(|| json!({"jsonrpc": "2.0", "status": "accepted"})),
+            Err(e) => json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": format!("Parse error: {}", e) }
+            }),
+        };
+        let resp_body = serde_json::to_string(&resp_val).unwrap_or_default();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            resp_body.len()
+        );
+        stream.write_all(header.as_bytes())?;
+        stream.write_all(resp_body.as_bytes())?;
+        return Ok(());
+    }
+
+    let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    stream.write_all(not_found.as_bytes())?;
+    Ok(())
+}
+
+/// Run headless MCP network server (HTTP JSON-RPC 2.0 + Server-Sent Events `/sse` streaming).
+pub fn run_mcp_http_server<P: EdgePlatform>(
+    platform: &mut P,
+    bind_addr: &str,
+    stream_interval_ms: u64,
+    mark_file: Option<&str>,
+) -> std::io::Result<()> {
+    let listener = TcpListener::bind(bind_addr)?;
+    let meta = platform.metadata();
+    eprintln!(
+        "[{} MCP] Listening on http://{} (POST /mcp for JSON-RPC, GET /sse for live telemetry stream)",
+        meta.mcp_server_name, bind_addr
+    );
+
+    for stream in listener.incoming().flatten() {
+        let _ = handle_http_connection(stream, platform, stream_interval_ms, mark_file);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AiDiagnostics, PlatformMetadata, SchemaField, SummarySample};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct MockSnapshot {
+        pub timestamp: u64,
+        pub cpu_pct: f32,
+    }
+
+    struct MockPlatform {
+        meta: PlatformMetadata,
+    }
+
+    impl EdgePlatform for MockPlatform {
+        type Snapshot = MockSnapshot;
+
+        fn metadata(&self) -> &PlatformMetadata {
+            &self.meta
+        }
+
+        fn collect_snapshot(&mut self, _ctx: &TickContext) -> Self::Snapshot {
+            MockSnapshot {
+                timestamp: 12345678,
+                cpu_pct: 25.0,
+            }
+        }
+
+        fn extract_summary_sample(
+            &self,
+            _snapshot: &Self::Snapshot,
+            _active_threshold_pct: f32,
+        ) -> SummarySample {
+            SummarySample::default()
+        }
+
+        fn extract_diagnostics(&self, _snapshot: &Self::Snapshot) -> AiDiagnostics {
+            AiDiagnostics {
+                health_status: "nominal".to_string(),
+                active_bottlenecks: vec![],
+                npu_status: "idle_online".to_string(),
+                thermal_headroom_c: Some(40),
+                power_efficiency: None,
+                summary: "Healthy test state".to_string(),
+                recommendations: vec![],
+            }
+        }
+
+        fn schema_json(&self) -> &'static str {
+            r#"{"title": "MockSnapshot"}"#
+        }
+
+        fn schema_fields(&self) -> &'static [SchemaField] {
+            &[]
+        }
+
+        fn format_oneshot(&self, _snapshot: &Self::Snapshot) -> String {
+            "ONESHOOT_TEST".to_string()
+        }
+    }
+
+    fn make_test_platform() -> MockPlatform {
+        MockPlatform {
+            meta: PlatformMetadata {
+                binary_name: "testtop",
+                board_name: "Mock Board",
+                description: "Mock Monitor",
+                version: "0.1.0",
+                default_idle_baseline_w: 10.0,
+                default_stream_interval_ms: 200,
+                mcp_server_name: "testtop-mcp",
+                mcp_scheme: "testtop",
+                default_mark_file: "/tmp/mock.mark",
+                accelerator_name: "Mock NPU",
+            },
+        }
+    }
+
+    #[test]
+    fn test_mcp_initialize_and_ping() {
+        let mut platform = make_test_platform();
+
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        });
+        let init_resp = handle_mcp_request(&mut platform, &init_req, None).unwrap();
+        assert_eq!(init_resp["result"]["serverInfo"]["name"], "testtop-mcp");
+        assert_eq!(init_resp["result"]["serverInfo"]["version"], "0.1.0");
+
+        let ping_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "ping"
+        });
+        let ping_resp = handle_mcp_request(&mut platform, &ping_req, None).unwrap();
+        assert_eq!(ping_resp["result"], json!({}));
+    }
+
+    #[test]
+    fn test_mcp_tools_list_and_call() {
+        let mut platform = make_test_platform();
+
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/list"
+        });
+        let list_resp = handle_mcp_request(&mut platform, &list_req, None).unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 4);
+
+        // Call get_ai_diagnostics
+        let diag_call = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "get_ai_diagnostics",
+                "arguments": {}
+            }
+        });
+        let diag_resp = handle_mcp_request(&mut platform, &diag_call, None).unwrap();
+        let text = diag_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Healthy test state"));
+        assert!(text.contains("nominal"));
+
+        // Call get_telemetry_snapshot
+        let snap_call = json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "get_telemetry_snapshot",
+                "arguments": {}
+            }
+        });
+        let snap_resp = handle_mcp_request(&mut platform, &snap_call, None).unwrap();
+        let snap_text = snap_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(snap_text.contains("12345678"));
+
+        // Call get_hardware_schema
+        let schema_call = json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "get_hardware_schema",
+                "arguments": {}
+            }
+        });
+        let schema_resp = handle_mcp_request(&mut platform, &schema_call, None).unwrap();
+        let schema_text = schema_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(schema_text.contains("MockSnapshot"));
+    }
+
+    #[test]
+    fn test_mcp_inject_marker() {
+        let mut platform = make_test_platform();
+        let tmp = tempfile::tempdir().unwrap();
+        let mark_file = tmp.path().join("injected.mark");
+        let mark_str = mark_file.to_str().unwrap();
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "inject_stream_marker",
+                "arguments": {
+                    "marker": "benchmark_phase_1"
+                }
+            }
+        });
+
+        let resp = handle_mcp_request(&mut platform, &req, Some(mark_str)).unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+        let content = std::fs::read_to_string(&mark_file).unwrap();
+        assert_eq!(content.trim(), "benchmark_phase_1");
+    }
+
+    #[test]
+    fn test_mcp_resources_list_and_read() {
+        let mut platform = make_test_platform();
+
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "resources/list"
+        });
+        let list_resp = handle_mcp_request(&mut platform, &list_req, None).unwrap();
+        let res = list_resp["result"]["resources"].as_array().unwrap();
+        assert_eq!(res.len(), 3);
+        assert_eq!(res[0]["uri"], "testtop://diagnostics/live");
+
+        let read_req = json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "resources/read",
+            "params": {
+                "uri": "testtop://diagnostics/live"
+            }
+        });
+        let read_resp = handle_mcp_request(&mut platform, &read_req, None).unwrap();
+        let text = read_resp["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Healthy test state"));
+    }
+
+    #[test]
+    fn test_mcp_unknown_method_and_unknown_tool() {
+        let mut platform = make_test_platform();
+
+        let unknown_tool_req = json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": {
+                "name": "unknown_tool",
+                "arguments": {}
+            }
+        });
+        let tool_resp = handle_mcp_request(&mut platform, &unknown_tool_req, None).unwrap();
+        assert_eq!(tool_resp["error"]["code"], -32601);
+
+        let unknown_method_req = json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "foobar"
+        });
+        let method_resp = handle_mcp_request(&mut platform, &unknown_method_req, None).unwrap();
+        assert_eq!(method_resp["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn test_mcp_notification_returns_none() {
+        let mut platform = make_test_platform();
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        let resp = handle_mcp_request(&mut platform, &notification, None);
+        assert!(resp.is_none(), "Notifications without ID should return None");
+    }
+
+    #[test]
+    fn test_mcp_resources_read_schema_and_telemetry() {
+        let mut platform = make_test_platform();
+
+        let schema_req = json!({
+            "jsonrpc": "2.0",
+            "id": 50,
+            "method": "resources/read",
+            "params": {
+                "uri": "testtop://telemetry/schema"
+            }
+        });
+        let schema_resp = handle_mcp_request(&mut platform, &schema_req, None).unwrap();
+        assert_eq!(
+            schema_resp["result"]["contents"][0]["text"],
+            r#"{"title": "MockSnapshot"}"#
+        );
+
+        let snap_req = json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "resources/read",
+            "params": {
+                "uri": "testtop://telemetry/snapshot"
+            }
+        });
+        let snap_resp = handle_mcp_request(&mut platform, &snap_req, None).unwrap();
+        let text = snap_resp["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(text.contains("12345678"));
+        assert!(text.contains("25"));
+    }
+
+    #[test]
+    fn test_mcp_http_health_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut platform = make_test_platform();
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = handle_http_connection(stream, &mut platform, 100, None);
+            }
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+
+        assert!(response.contains("HTTP/1.1 200 OK"));
+        assert!(response.contains("\"status\":\"ok\""));
+        assert!(response.contains("Healthy test state"));
+
+        server_thread.join().unwrap();
+    }
+}

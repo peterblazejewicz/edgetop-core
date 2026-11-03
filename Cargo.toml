@@ -1,0 +1,32 @@
+[package]
+name = "edgetop-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+authors = ["Piotr Błażejewicz (Peter Blazejewicz) <peterblazejewicz@users.noreply.github.com>"]
+license = "MIT AND BSD-3-Clause"
+description = "Zero-OS-bloat cross-platform core foundation for edge hardware monitoring (streaming, summary, CLI, /slots, and MCP engines)"
+repository = "https://github.com/peterblazejewicz/edgetop-core"
+homepage = "https://github.com/peterblazejewicz/edgetop-core"
+readme = "README.md"
+keywords = ["telemetry", "streaming", "mcp", "llm", "embedded"]
+categories = ["command-line-utilities", "embedded"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+needless_borrows_for_generic_args = "warn"
+collapsible_match = "warn"
+redundant_closure = "warn"
+print_literal = "allow"
+too_many_arguments = "allow"
