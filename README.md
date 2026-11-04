@@ -1,6 +1,6 @@
 # edgetop-core
 
-Zero-OS-bloat cross-platform core foundation for edge hardware telemetry and monitoring (`ventop-ai`, `mutop-ai`).
+Cross-platform core library for edge hardware telemetry and monitoring (`ventop-ai`, `mutop-ai`).
 
 ## Capabilities
 - **Streaming & Cadence**: Drift-compensated loop, `--mark-file` atomic consumption, process lifecycle tracking.
@@ -11,4 +11,4 @@ Zero-OS-bloat cross-platform core foundation for edge hardware telemetry and mon
 - **CLI Engine**: Parameterized CLI argument parsing, help, and schema formatting.
 
 ## License
-MIT AND BSD-3-Clause
+MIT OR Apache-2.0
