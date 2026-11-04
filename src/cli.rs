@@ -1,7 +1,25 @@
 // SPDX-License-Identifier: MIT OR BSD-3-Clause
 // Copyright (c) 2026 Piotr Błażejewicz and contributors
 
-use crate::PlatformMetadata;
+use crate::{EdgePlatform, PlatformMetadata};
+
+#[cfg(windows)]
+extern "system" {
+    fn SetConsoleOutputCP(wCodePageID: u32) -> i32;
+    fn SetConsoleCP(wCodePageID: u32) -> i32;
+}
+
+/// Initialize the Windows console codepage to UTF-8 (65001) to prevent mojibake in PowerShell and cmd.
+/// On non-Windows platforms, this is a zero-cost no-op.
+pub fn init_console_utf8() {
+    #[cfg(windows)]
+    // SAFETY: SetConsoleOutputCP and SetConsoleCP are standard Win32 API functions from kernel32
+    // that set the console codepage and do not dereference pointers or compromise memory safety.
+    unsafe {
+        SetConsoleOutputCP(65001);
+        SetConsoleCP(65001);
+    }
+}
 
 /// Options parsed from command-line arguments.
 #[derive(Debug, Clone, PartialEq)]
@@ -256,10 +274,138 @@ where
         Ok(CliAction::Json(opts))
     } else if oneshot_mode {
         Ok(CliAction::Oneshot(opts))
-    } else if explicit_stream {
+    } else if explicit_stream
+        || (!opts.calibrate_idle
+            && (opts.duration_secs.is_some() || opts.summary || opts.mark_file.is_some()))
+    {
         Ok(CliAction::Stream(opts))
     } else {
         Ok(CliAction::RunTui(opts))
+    }
+}
+
+/// Parse command-line arguments from any iterator of string-like items.
+pub fn parse_args_from<I, T>(args: I, meta: &PlatformMetadata) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<str>,
+{
+    parse_args(args, meta)
+}
+
+/// Execute CLI action for non-TUI modes.
+///
+/// If `action` is `CliAction::RunTui(opts)`, returns `Ok(Some(opts))` allowing the caller
+/// to start its interactive TUI loop.
+/// For all other actions (Help, Version, Schema, Json, Oneshot, Stream, McpStdio, McpHttp),
+/// the action is executed to completion and `Ok(None)` is returned.
+///
+/// Automatically calls `init_console_utf8()` to ensure proper codepage setup on Windows.
+pub fn run_cli_mode<P: EdgePlatform>(
+    platform: &mut P,
+    action: CliAction,
+) -> Result<Option<CliOptions>, anyhow::Error> {
+    init_console_utf8();
+
+    match action {
+        CliAction::PrintHelp => {
+            print!("{}", format_help(platform.metadata()));
+            Ok(None)
+        }
+        CliAction::PrintVersion => {
+            let meta = platform.metadata();
+            println!("{} {}", meta.binary_name, meta.version);
+            Ok(None)
+        }
+        CliAction::PrintSchema => {
+            print!(
+                "{}",
+                crate::schema::format_schema_table(platform.metadata(), platform.schema_fields())
+            );
+            Ok(None)
+        }
+        CliAction::Json(opts) => {
+            apply_idle_baseline(platform, &opts);
+            let ctx = crate::TickContext {
+                tick_index: 0,
+                interval_ms: Some(opts.interval_ms as f64),
+                marker: None,
+                events: Vec::new(),
+                tracked_patterns: opts.tracked_processes.clone(),
+                include_threads: opts.include_threads,
+                elapsed_run_secs: 0.0,
+            };
+            let snap = platform.collect_snapshot(&ctx);
+            println!("{}", serde_json::to_string_pretty(&snap)?);
+            Ok(None)
+        }
+        CliAction::Oneshot(opts) => {
+            apply_idle_baseline(platform, &opts);
+            let ctx = crate::TickContext {
+                tick_index: 0,
+                interval_ms: Some(opts.interval_ms as f64),
+                marker: None,
+                events: Vec::new(),
+                tracked_patterns: opts.tracked_processes.clone(),
+                include_threads: opts.include_threads,
+                elapsed_run_secs: 0.0,
+            };
+            let snap = platform.collect_snapshot(&ctx);
+            print!("{}", platform.format_oneshot(&snap));
+            Ok(None)
+        }
+        CliAction::Stream(opts) => {
+            apply_idle_baseline(platform, &opts);
+            let stream_opts = crate::stream::StreamOptions {
+                interval_ms: opts.interval_ms,
+                tracked_patterns: opts.tracked_processes.clone(),
+                include_threads: opts.include_threads,
+                duration_secs: opts.duration_secs,
+                summary: opts.summary,
+                mark_file: opts.mark_file.clone(),
+                active_threshold_pct: opts.active_threshold_pct,
+            };
+            let mut stdout = std::io::stdout();
+            let start = std::time::Instant::now();
+            let accumulator =
+                crate::stream::run_stream(platform, &stream_opts, &mut stdout, || false);
+            if opts.summary {
+                let elapsed = start.elapsed().as_secs_f64();
+                print!(
+                    "{}",
+                    accumulator.format_report(
+                        platform.metadata(),
+                        opts.active_threshold_pct,
+                        elapsed,
+                    )
+                );
+            }
+            Ok(None)
+        }
+        CliAction::McpStdio(opts) => {
+            apply_idle_baseline(platform, &opts);
+            crate::mcp::run_mcp_stdio(platform, opts.mark_file.as_deref());
+            Ok(None)
+        }
+        CliAction::McpHttp(addr, opts) => {
+            apply_idle_baseline(platform, &opts);
+            crate::mcp::run_mcp_http_server(
+                platform,
+                &addr,
+                opts.interval_ms,
+                opts.mark_file.as_deref(),
+            )?;
+            Ok(None)
+        }
+        CliAction::RunTui(opts) => Ok(Some(opts)),
+    }
+}
+
+fn apply_idle_baseline<P: EdgePlatform>(platform: &mut P, opts: &CliOptions) {
+    if opts.calibrate_idle {
+        platform.calibrate_idle_baseline();
+    } else if let Some(w) = opts.idle_baseline_w {
+        platform.set_idle_baseline_w(w);
     }
 }
 
@@ -460,5 +606,98 @@ mod tests {
         assert!(help.contains("--json"));
         assert!(help.contains("--stream [MS]"));
         assert!(help.contains("--mcp"));
+    }
+
+    #[test]
+    fn test_cli_headless_inference_and_parse_args_from() {
+        // -d and --summary without -s or -w infers Stream mode with default interval
+        let act1 = parse_args(["mutop-ai", "-d", "2", "--summary"], &TEST_META).unwrap();
+        match act1 {
+            CliAction::Stream(opts) => {
+                assert_eq!(opts.interval_ms, 200);
+                assert_eq!(opts.duration_secs, Some(2));
+                assert!(opts.summary);
+            }
+            _ => panic!("Expected inferred Stream action for -d 2 --summary"),
+        }
+
+        // --mark-file without -s infers Stream mode
+        let act2 =
+            parse_args_from(["mutop-ai", "--mark-file", "/tmp/marker.txt"], &TEST_META).unwrap();
+        match act2 {
+            CliAction::Stream(opts) => {
+                assert_eq!(opts.interval_ms, 200);
+                assert_eq!(opts.mark_file, Some("/tmp/marker.txt".to_string()));
+            }
+            _ => panic!("Expected inferred Stream action for --mark-file"),
+        }
+
+        // --summary alone infers Stream mode
+        let act3 = parse_args(["mutop-ai", "--summary"], &TEST_META).unwrap();
+        match act3 {
+            CliAction::Stream(opts) => {
+                assert_eq!(opts.interval_ms, 200);
+                assert!(opts.summary);
+            }
+            _ => panic!("Expected inferred Stream action for --summary"),
+        }
+
+        // No flags defaults to RunTui
+        let act4 = parse_args(["mutop-ai"], &TEST_META).unwrap();
+        assert!(matches!(act4, CliAction::RunTui(_)));
+    }
+
+    #[test]
+    fn test_init_console_utf8_does_not_panic() {
+        init_console_utf8();
+    }
+
+    struct MockPlatform;
+    impl EdgePlatform for MockPlatform {
+        type Snapshot = ();
+        fn metadata(&self) -> &PlatformMetadata {
+            &TEST_META
+        }
+        fn collect_snapshot(&mut self, _ctx: &crate::TickContext) -> Self::Snapshot {}
+        fn extract_summary_sample(&self, _s: &Self::Snapshot, _t: f32) -> crate::SummarySample {
+            crate::SummarySample::default()
+        }
+        fn extract_diagnostics(&self, _s: &Self::Snapshot) -> crate::AiDiagnostics {
+            crate::AiDiagnostics::default()
+        }
+        fn schema_json(&self) -> &'static str {
+            "{}"
+        }
+        fn schema_fields(&self) -> &'static [crate::SchemaField] {
+            &[]
+        }
+        fn format_oneshot(&self, _s: &Self::Snapshot) -> String {
+            "mock oneshot".to_string()
+        }
+    }
+
+    #[test]
+    fn test_run_cli_mode_dispatch() {
+        let mut platform = MockPlatform;
+
+        // PrintHelp, PrintVersion, PrintSchema return Ok(None)
+        assert!(run_cli_mode(&mut platform, CliAction::PrintHelp)
+            .unwrap()
+            .is_none());
+        assert!(run_cli_mode(&mut platform, CliAction::PrintVersion)
+            .unwrap()
+            .is_none());
+        assert!(run_cli_mode(&mut platform, CliAction::PrintSchema)
+            .unwrap()
+            .is_none());
+
+        // Oneshot returns Ok(None)
+        let oneshot_act = CliAction::Oneshot(CliOptions::default());
+        assert!(run_cli_mode(&mut platform, oneshot_act).unwrap().is_none());
+
+        // RunTui returns Ok(Some(opts))
+        let tui_opts = CliOptions::default();
+        let res = run_cli_mode(&mut platform, CliAction::RunTui(tui_opts.clone())).unwrap();
+        assert_eq!(res, Some(tui_opts));
     }
 }

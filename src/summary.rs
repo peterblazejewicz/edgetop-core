@@ -340,6 +340,11 @@ impl SummaryAccumulator {
                 .iter()
                 .any(|s| s.tracked_proc_eco_qos.unwrap_or(false));
 
+            let slice_fan: Vec<u32> = slice.iter().filter_map(|s| s.fan_rpm).collect();
+            let fan_stats = calc_u32_stats(slice_fan);
+            let median_fan_rpm = fan_stats.as_ref().map(|st| st.median);
+            let max_fan_rpm = fan_stats.as_ref().map(|st| st.max);
+
             intervals.push(MarkerIntervalSummary {
                 start_marker: m_curr_label.clone(),
                 end_marker: next_label.to_string(),
@@ -361,6 +366,8 @@ impl SummaryAccumulator {
                 median_proc_little_threads,
                 median_proc_rss_mb,
                 proc_eco_qos_detected,
+                median_fan_rpm,
+                max_fan_rpm,
             });
         }
 
@@ -533,6 +540,13 @@ impl SummaryAccumulator {
                     .median_power_w
                     .map(|p| format!("{:.2} W", p))
                     .unwrap_or_else(|| "N/A".to_string());
+                let fan_str = match (inv.median_fan_rpm, inv.max_fan_rpm) {
+                    (Some(med), Some(max)) if med == max => format!(" | Fan max {} RPM", max),
+                    (Some(med), Some(max)) => format!(" | Fan med {} / max {} RPM", med, max),
+                    (None, Some(max)) => format!(" | Fan max {} RPM", max),
+                    (Some(med), None) => format!(" | Fan med {} RPM", med),
+                    _ => String::new(),
+                };
                 let _ = writeln!(
                     out,
                     "  \"{}\" -> \"{}\" ({:.1}s, {} samples):",
@@ -540,12 +554,13 @@ impl SummaryAccumulator {
                 );
                 let _ = writeln!(
                     out,
-                    "    Overall : Power: median {} | {} Active: {:5.1}% | CPU: Big {:4.1}%, Little {:4.1}%",
+                    "    Overall : Power: median {} | {} Active: {:5.1}% | CPU: Big {:4.1}%, Little {:4.1}%{}",
                     power_str,
                     meta.accelerator_name,
                     inv.accelerator_active_pct,
                     inv.median_cpu_big_pct,
-                    inv.median_cpu_little_pct
+                    inv.median_cpu_little_pct,
+                    fan_str
                 );
                 if inv.median_proc_cpu_pct.is_some() || inv.median_proc_big_threads.is_some() {
                     let name = inv.tracked_proc_name.as_deref().unwrap_or("process");
@@ -903,6 +918,7 @@ mod tests {
 
         // Verify marker interval output
         assert!(report.contains("\"prompt_end\" -> \"token_gen_end\""));
+        assert!(report.contains("Fan max 2800 RPM"));
         assert!(report.contains("Process : llama-server CPU: median"));
         assert!(report.contains("(P/Big:"));
         assert!(report.contains("Threads: P/Big:4 LP-E/Little:2"));

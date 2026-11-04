@@ -153,6 +153,8 @@ pub struct MarkerIntervalSummary {
     pub median_proc_little_threads: Option<u32>,
     pub median_proc_rss_mb: Option<u32>,
     pub proc_eco_qos_detected: bool,
+    pub median_fan_rpm: Option<u32>,
+    pub max_fan_rpm: Option<u32>,
 }
 
 /// Core trait representing an edge hardware monitoring platform.
@@ -189,4 +191,10 @@ pub trait EdgePlatform: Send + Sync {
     fn current_tracked_processes(&self, _snapshot: &Self::Snapshot) -> Vec<(u32, String)> {
         Vec::new()
     }
+
+    /// Calibrate idle power baseline at startup.
+    fn calibrate_idle_baseline(&mut self) {}
+
+    /// Override idle power baseline in Watts.
+    fn set_idle_baseline_w(&mut self, _w: f64) {}
 }
