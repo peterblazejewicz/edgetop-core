@@ -20,10 +20,14 @@ pub fn format_schema_table(meta: &PlatformMetadata, fields: &[SchemaField]) -> S
     let _ = writeln!(out, "{:<32} {:<12} DESCRIPTION", "FIELD", "TYPE");
     let _ = writeln!(
         out,
-        "────────────────────────────────────────────────────────────────────────────────"
+        "--------------------------------------------------------------------------------"
     );
     for f in fields {
-        let _ = writeln!(out, "{:<32} {:<12} {}", f.field, f.field_type, f.description);
+        let _ = writeln!(
+            out,
+            "{:<32} {:<12} {}",
+            f.field, f.field_type, f.description
+        );
     }
     out
 }
@@ -33,7 +37,7 @@ pub fn print_schema(meta: &PlatformMetadata, schema_json: &str, fields: &[Schema
     print!("{}", format_schema_table(meta, fields));
     println!();
     println!("JSON SCHEMA DRAFT (draft/2020-12):");
-    println!("────────────────────────────────────────────────────────────────────────────────");
+    println!("--------------------------------------------------------------------------------");
     println!("{}", schema_json);
 }
 
@@ -70,6 +74,10 @@ mod tests {
     #[test]
     fn test_format_schema_table() {
         let formatted = format_schema_table(&TEST_META, TEST_FIELDS);
+        assert!(
+            formatted.is_ascii(),
+            "Schema table must be 100% 7-bit ASCII"
+        );
         assert!(formatted.contains("EDGETOP-TEST TELEMETRY SCHEMA"));
         assert!(formatted.contains("timestamp_unix"));
         assert!(formatted.contains("u64"));

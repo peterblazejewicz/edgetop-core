@@ -726,7 +726,10 @@ mod tests {
             "method": "notifications/initialized"
         });
         let resp = handle_mcp_request(&mut platform, &notification, None);
-        assert!(resp.is_none(), "Notifications without ID should return None");
+        assert!(
+            resp.is_none(),
+            "Notifications without ID should return None"
+        );
     }
 
     #[test]

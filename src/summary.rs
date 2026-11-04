@@ -105,6 +105,14 @@ pub struct SummaryAccumulator {
     pub total_samples: usize,
     pub accelerator_active_samples: usize,
     pub accelerator_active_and_tracked_busy_samples: usize,
+    pub tracked_proc_names: Vec<String>,
+    pub proc_cpu_pcts: Vec<f32>,
+    pub proc_big_cpu_pcts: Vec<f32>,
+    pub proc_little_cpu_pcts: Vec<f32>,
+    pub proc_big_threads: Vec<u32>,
+    pub proc_little_threads: Vec<u32>,
+    pub proc_rss_mbs: Vec<u64>,
+    pub proc_eco_qos_flags: Vec<bool>,
 }
 
 impl SummaryAccumulator {
@@ -137,10 +145,7 @@ impl SummaryAccumulator {
         self.net_tx_mb_s.push(s.net_tx_mb_s);
 
         for (zone, temp) in &s.temps {
-            self.temps
-                .entry(zone.clone())
-                .or_default()
-                .push(*temp);
+            self.temps.entry(zone.clone()).or_default().push(*temp);
         }
 
         if let Some(tps) = s.prompt_tps {
@@ -159,6 +164,31 @@ impl SummaryAccumulator {
             if s.tracked_proc_busy {
                 self.accelerator_active_and_tracked_busy_samples += 1;
             }
+        }
+
+        if let Some(ref name) = s.tracked_proc_name {
+            self.tracked_proc_names.push(name.clone());
+        }
+        if let Some(v) = s.tracked_proc_cpu_pct {
+            self.proc_cpu_pcts.push(v);
+        }
+        if let Some(v) = s.tracked_proc_big_cpu_pct {
+            self.proc_big_cpu_pcts.push(v);
+        }
+        if let Some(v) = s.tracked_proc_little_cpu_pct {
+            self.proc_little_cpu_pcts.push(v);
+        }
+        if let Some(v) = s.tracked_proc_big_threads {
+            self.proc_big_threads.push(v);
+        }
+        if let Some(v) = s.tracked_proc_little_threads {
+            self.proc_little_threads.push(v);
+        }
+        if let Some(v) = s.tracked_proc_rss_mb {
+            self.proc_rss_mbs.push(v);
+        }
+        if let Some(v) = s.tracked_proc_eco_qos {
+            self.proc_eco_qos_flags.push(v);
         }
     }
 
@@ -199,7 +229,8 @@ impl SummaryAccumulator {
             let start_idx = cur_start.min(self.samples.len());
             let end_idx = if is_next_end
                 || (next_idx < self.samples.len()
-                    && self.samples[next_idx].accelerator_phase == AcceleratorPhase::TokenGeneration
+                    && self.samples[next_idx].accelerator_phase
+                        == AcceleratorPhase::TokenGeneration
                     && (next_idx + 1 >= self.samples.len()
                         || self.samples[next_idx + 1].accelerator_phase
                             != AcceleratorPhase::TokenGeneration))
@@ -265,6 +296,50 @@ impl SummaryAccumulator {
                 .filter_map(|s| s.decode_tps)
                 .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
+            let tracked_proc_name = slice.iter().find_map(|s| s.tracked_proc_name.clone());
+
+            let slice_proc_cpu: Vec<f32> = slice
+                .iter()
+                .filter_map(|s| s.tracked_proc_cpu_pct)
+                .collect();
+            let median_proc_cpu_pct = calc_f32_stats(slice_proc_cpu).map(|st| st.median);
+
+            let slice_proc_big_cpu: Vec<f32> = slice
+                .iter()
+                .filter_map(|s| s.tracked_proc_big_cpu_pct)
+                .collect();
+            let median_proc_big_cpu_pct = calc_f32_stats(slice_proc_big_cpu).map(|st| st.median);
+
+            let slice_proc_little_cpu: Vec<f32> = slice
+                .iter()
+                .filter_map(|s| s.tracked_proc_little_cpu_pct)
+                .collect();
+            let median_proc_little_cpu_pct =
+                calc_f32_stats(slice_proc_little_cpu).map(|st| st.median);
+
+            let slice_proc_big_th: Vec<u32> = slice
+                .iter()
+                .filter_map(|s| s.tracked_proc_big_threads)
+                .collect();
+            let median_proc_big_threads = calc_u32_stats(slice_proc_big_th).map(|st| st.median);
+
+            let slice_proc_little_th: Vec<u32> = slice
+                .iter()
+                .filter_map(|s| s.tracked_proc_little_threads)
+                .collect();
+            let median_proc_little_threads =
+                calc_u32_stats(slice_proc_little_th).map(|st| st.median);
+
+            let slice_proc_rss: Vec<u32> = slice
+                .iter()
+                .filter_map(|s| s.tracked_proc_rss_mb.map(|m| m as u32))
+                .collect();
+            let median_proc_rss_mb = calc_u32_stats(slice_proc_rss).map(|st| st.median);
+
+            let proc_eco_qos_detected = slice
+                .iter()
+                .any(|s| s.tracked_proc_eco_qos.unwrap_or(false));
+
             intervals.push(MarkerIntervalSummary {
                 start_marker: m_curr_label.clone(),
                 end_marker: next_label.to_string(),
@@ -278,6 +353,14 @@ impl SummaryAccumulator {
                 decoded_tokens,
                 prompt_tps,
                 decode_tps,
+                tracked_proc_name,
+                median_proc_cpu_pct,
+                median_proc_big_cpu_pct,
+                median_proc_little_cpu_pct,
+                median_proc_big_threads,
+                median_proc_little_threads,
+                median_proc_rss_mb,
+                proc_eco_qos_detected,
             });
         }
 
@@ -337,7 +420,7 @@ impl SummaryAccumulator {
         );
         let _ = writeln!(
             out,
-            "────────────────────────────────────────────────────────────────────────────────"
+            "--------------------------------------------------------------------------------"
         );
 
         let print_f64_row = |out: &mut String, name: &str, data: &[f64], unit: &str| {
@@ -390,6 +473,37 @@ impl SummaryAccumulator {
         print_f32_row(&mut out, "CPU Total Load", &self.cpu_total, "%");
         print_f32_row(&mut out, "  Big Cores Load", &self.cpu_big, "%");
         print_f32_row(&mut out, "  Little Cores Load", &self.cpu_little, "%");
+
+        if !self.proc_cpu_pcts.is_empty() {
+            print_f32_row(&mut out, "Tracked Proc CPU", &self.proc_cpu_pcts, "%");
+            print_f32_row(
+                &mut out,
+                "  Proc P/Big Core CPU",
+                &self.proc_big_cpu_pcts,
+                "%",
+            );
+            print_f32_row(
+                &mut out,
+                "  Proc LP-E/Little CPU",
+                &self.proc_little_cpu_pcts,
+                "%",
+            );
+            print_u32_row(
+                &mut out,
+                "  Proc P/Big Threads",
+                &self.proc_big_threads,
+                "count",
+            );
+            print_u32_row(
+                &mut out,
+                "  Proc LP-E/Little Threads",
+                &self.proc_little_threads,
+                "",
+            );
+            let rss_u32: Vec<u32> = self.proc_rss_mbs.iter().map(|m| *m as u32).collect();
+            print_u32_row(&mut out, "  Proc Working Set", &rss_u32, "MB");
+        }
+
         print_f32_row(&mut out, "GPU Active Duty", &self.gpu_duty, "%");
         print_f64_row(&mut out, "RAM Available", &self.ram_available_gb, "GB");
         print_f64_row(&mut out, "Disk Read", &self.disk_read_mb_s, "MB/s");
@@ -402,7 +516,7 @@ impl SummaryAccumulator {
         if !self.temps.is_empty() {
             let _ = writeln!(out, "Thermals:");
             for (zone, vals) in &self.temps {
-                print_f32_row(&mut out, &format!("  {}", zone), vals, "°C");
+                print_f32_row(&mut out, &format!("  {}", zone), vals, "C");
             }
         }
 
@@ -412,7 +526,7 @@ impl SummaryAccumulator {
             let _ = writeln!(out, "MARKER PHASES & INTERVAL PROFILING:");
             let _ = writeln!(
                 out,
-                "────────────────────────────────────────────────────────────────────────────────"
+                "--------------------------------------------------------------------------------"
             );
             for inv in intervals {
                 let power_str = inv
@@ -421,7 +535,7 @@ impl SummaryAccumulator {
                     .unwrap_or_else(|| "N/A".to_string());
                 let _ = writeln!(
                     out,
-                    "  \"{}\" → \"{}\" ({:.1}s, {} samples):",
+                    "  \"{}\" -> \"{}\" ({:.1}s, {} samples):",
                     inv.start_marker, inv.end_marker, inv.duration_secs, inv.samples_count
                 );
                 let _ = writeln!(
@@ -433,6 +547,25 @@ impl SummaryAccumulator {
                     inv.median_cpu_big_pct,
                     inv.median_cpu_little_pct
                 );
+                if inv.median_proc_cpu_pct.is_some() || inv.median_proc_big_threads.is_some() {
+                    let name = inv.tracked_proc_name.as_deref().unwrap_or("process");
+                    let cpu_med = inv.median_proc_cpu_pct.unwrap_or(0.0);
+                    let big_cpu = inv.median_proc_big_cpu_pct.unwrap_or(0.0);
+                    let little_cpu = inv.median_proc_little_cpu_pct.unwrap_or(0.0);
+                    let big_th = inv.median_proc_big_threads.unwrap_or(0);
+                    let little_th = inv.median_proc_little_threads.unwrap_or(0);
+                    let ws_mb = inv.median_proc_rss_mb.unwrap_or(0);
+                    let eco_tag = if inv.proc_eco_qos_detected {
+                        " [EcoQoS]"
+                    } else {
+                        ""
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    Process : {} CPU: median {:4.1}% (P/Big: {:4.1}%, LP-E/Little: {:4.1}%) | Threads: P/Big:{} LP-E/Little:{} | WS: {} MB{}",
+                        name, cpu_med, big_cpu, little_cpu, big_th, little_th, ws_mb, eco_tag
+                    );
+                }
                 if inv.decoded_tokens > 0 {
                     let tps_str = inv
                         .decode_tps
@@ -538,6 +671,7 @@ mod tests {
             decode_tps: None,
             tracked_proc_busy: true,
             marker: Some("prefill_start".to_string()),
+            ..Default::default()
         };
 
         let s2 = SummarySample {
@@ -565,6 +699,7 @@ mod tests {
             decode_tps: Some(25.0),
             tracked_proc_busy: true,
             marker: Some("gen_start".to_string()),
+            ..Default::default()
         };
 
         let s3 = SummarySample {
@@ -592,6 +727,7 @@ mod tests {
             decode_tps: None,
             tracked_proc_busy: false,
             marker: Some("done".to_string()),
+            ..Default::default()
         };
 
         acc.record_sample(&s1);
@@ -661,5 +797,116 @@ mod tests {
         assert_eq!(intervals[0].prompt_tokens, 512);
         assert_eq!(intervals[0].decoded_tokens, 128);
         assert_eq!(intervals[0].decode_tps, Some(30.0));
+    }
+
+    #[test]
+    fn test_summary_pure_ascii_and_tracked_process_reporting() {
+        let mut acc = SummaryAccumulator::default();
+
+        let s1 = SummarySample {
+            interval_secs: 0.2,
+            power_w: Some(14.5),
+            fan_rpm: Some(2800),
+            cpu_total_pct: 68.0,
+            cpu_big_pct: 55.0,
+            cpu_little_pct: 13.0,
+            gpu_duty_pct: Some(0.0),
+            ram_available_gb: 8.5,
+            disk_read_mb_s: 0.0,
+            disk_write_mb_s: 0.0,
+            disk_util_pct: 0.0,
+            net_rx_mb_s: 0.0,
+            net_tx_mb_s: 0.0,
+            temps: vec![("CPU P-Core".to_string(), 48.0)],
+            accelerator_active: true,
+            accelerator_phase: AcceleratorPhase::TokenGeneration,
+            is_heuristic: false,
+            prompt_tokens_processed: 256,
+            tokens_decoded: 64,
+            completed_task_tokens: None,
+            prompt_tps: None,
+            decode_tps: Some(28.5),
+            tracked_proc_busy: true,
+            marker: Some("prompt_end".to_string()),
+            tracked_proc_name: Some("llama-server".to_string()),
+            tracked_proc_cpu_pct: Some(65.0),
+            tracked_proc_big_cpu_pct: Some(55.0),
+            tracked_proc_little_cpu_pct: Some(10.0),
+            tracked_proc_big_threads: Some(4),
+            tracked_proc_little_threads: Some(2),
+            tracked_proc_rss_mb: Some(4096),
+            tracked_proc_eco_qos: Some(true),
+        };
+
+        let s2 = SummarySample {
+            interval_secs: 0.2,
+            power_w: Some(14.8),
+            fan_rpm: Some(2800),
+            cpu_total_pct: 70.0,
+            cpu_big_pct: 58.0,
+            cpu_little_pct: 12.0,
+            gpu_duty_pct: Some(0.0),
+            ram_available_gb: 8.5,
+            disk_read_mb_s: 0.0,
+            disk_write_mb_s: 0.0,
+            disk_util_pct: 0.0,
+            net_rx_mb_s: 0.0,
+            net_tx_mb_s: 0.0,
+            temps: vec![("CPU P-Core".to_string(), 50.0)],
+            accelerator_active: true,
+            accelerator_phase: AcceleratorPhase::TokenGeneration,
+            is_heuristic: false,
+            prompt_tokens_processed: 256,
+            tokens_decoded: 128,
+            completed_task_tokens: None,
+            prompt_tps: None,
+            decode_tps: Some(30.0),
+            tracked_proc_busy: true,
+            marker: Some("token_gen_end".to_string()),
+            tracked_proc_name: Some("llama-server".to_string()),
+            tracked_proc_cpu_pct: Some(67.0),
+            tracked_proc_big_cpu_pct: Some(57.0),
+            tracked_proc_little_cpu_pct: Some(10.0),
+            tracked_proc_big_threads: Some(4),
+            tracked_proc_little_threads: Some(2),
+            tracked_proc_rss_mb: Some(4096),
+            tracked_proc_eco_qos: Some(true),
+        };
+
+        acc.record_sample(&s1);
+        acc.record_sample(&s2);
+
+        let report = acc.format_report(&TEST_META, 50.0, 0.4);
+
+        // Verify pure 7-bit ASCII (zero mojibake)
+        assert!(
+            !report.contains('─'),
+            "Report must not contain box-drawing character U+2500"
+        );
+        assert!(
+            !report.contains('→'),
+            "Report must not contain unicode arrow U+2192"
+        );
+        assert!(
+            !report.contains('°'),
+            "Report must not contain degree sign U+00B0"
+        );
+        assert!(report.is_ascii(), "Report must be 100% 7-bit ASCII");
+
+        // Verify tracked process summary rows
+        assert!(report.contains("Tracked Proc CPU (%)"));
+        assert!(report.contains("Proc P/Big Core CPU (%)"));
+        assert!(report.contains("Proc LP-E/Little CPU (%)"));
+        assert!(report.contains("Proc P/Big Threads (count)"));
+        assert!(report.contains("Proc LP-E/Little Threads"));
+        assert!(report.contains("Proc Working Set (MB)"));
+
+        // Verify marker interval output
+        assert!(report.contains("\"prompt_end\" -> \"token_gen_end\""));
+        assert!(report.contains("Process : llama-server CPU: median"));
+        assert!(report.contains("(P/Big:"));
+        assert!(report.contains("Threads: P/Big:4 LP-E/Little:2"));
+        assert!(report.contains("WS: 4096 MB"));
+        assert!(report.contains("[EcoQoS]"));
     }
 }

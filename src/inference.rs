@@ -496,10 +496,7 @@ pub fn parse_llm_args_from_cmdline(
                     model_path = Some(raw_path.to_string());
 
                     // Cross-platform filename extraction (handles both / and \)
-                    let file_name = raw_path
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or(raw_path);
+                    let file_name = raw_path.rsplit(['/', '\\']).next().unwrap_or(raw_path);
                     model_name = Some(file_name.to_string());
 
                     if let Ok(meta) = fs::metadata(raw_path) {

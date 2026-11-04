@@ -112,6 +112,14 @@ pub struct SummarySample {
     pub decode_tps: Option<f32>,
     pub tracked_proc_busy: bool,
     pub marker: Option<String>,
+    pub tracked_proc_name: Option<String>,
+    pub tracked_proc_cpu_pct: Option<f32>,
+    pub tracked_proc_big_cpu_pct: Option<f32>,
+    pub tracked_proc_little_cpu_pct: Option<f32>,
+    pub tracked_proc_big_threads: Option<u32>,
+    pub tracked_proc_little_threads: Option<u32>,
+    pub tracked_proc_rss_mb: Option<u64>,
+    pub tracked_proc_eco_qos: Option<bool>,
 }
 
 /// Field descriptor in self-describing schema.
@@ -137,6 +145,14 @@ pub struct MarkerIntervalSummary {
     pub decoded_tokens: u32,
     pub prompt_tps: Option<f32>,
     pub decode_tps: Option<f32>,
+    pub tracked_proc_name: Option<String>,
+    pub median_proc_cpu_pct: Option<f32>,
+    pub median_proc_big_cpu_pct: Option<f32>,
+    pub median_proc_little_cpu_pct: Option<f32>,
+    pub median_proc_big_threads: Option<u32>,
+    pub median_proc_little_threads: Option<u32>,
+    pub median_proc_rss_mb: Option<u32>,
+    pub proc_eco_qos_detected: bool,
 }
 
 /// Core trait representing an edge hardware monitoring platform.

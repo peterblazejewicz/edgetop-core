@@ -413,11 +413,7 @@ mod tests {
                     tick: ctx.tick_index,
                 }
             }
-            fn extract_summary_sample(
-                &self,
-                _s: &Self::Snapshot,
-                _t: f32,
-            ) -> SummarySample {
+            fn extract_summary_sample(&self, _s: &Self::Snapshot, _t: f32) -> SummarySample {
                 SummarySample::default()
             }
             fn extract_diagnostics(&self, _s: &Self::Snapshot) -> AiDiagnostics {

@@ -104,7 +104,8 @@ where
                         Err(_) => {
                             return Err(format!(
                                 "error: invalid value '{}' for '{}'",
-                                args_vec[i], args_vec[i - 1]
+                                args_vec[i],
+                                args_vec[i - 1]
                             ));
                         }
                     }
@@ -121,7 +122,8 @@ where
                         Err(_) => {
                             return Err(format!(
                                 "error: invalid value '{}' for '{}'",
-                                args_vec[i], args_vec[i - 1]
+                                args_vec[i],
+                                args_vec[i - 1]
                             ));
                         }
                     }
@@ -137,7 +139,8 @@ where
                         Err(_) => {
                             return Err(format!(
                                 "error: invalid value '{}' for '{}'",
-                                args_vec[i], args_vec[i - 1]
+                                args_vec[i],
+                                args_vec[i - 1]
                             ));
                         }
                     }
@@ -153,7 +156,8 @@ where
                         Err(_) => {
                             return Err(format!(
                                 "error: invalid value '{}' for '{}'",
-                                args_vec[i], args_vec[i - 1]
+                                args_vec[i],
+                                args_vec[i - 1]
                             ));
                         }
                     }
@@ -169,7 +173,8 @@ where
                         Err(_) => {
                             return Err(format!(
                                 "error: invalid value '{}' for '{}'",
-                                args_vec[i], args_vec[i - 1]
+                                args_vec[i],
+                                args_vec[i - 1]
                             ));
                         }
                     }
@@ -206,7 +211,8 @@ where
                         Err(_) => {
                             return Err(format!(
                                 "error: invalid value '{}' for '{}'",
-                                args_vec[i], args_vec[i - 1]
+                                args_vec[i],
+                                args_vec[i - 1]
                             ));
                         }
                     }
@@ -380,8 +386,7 @@ mod tests {
             _ => panic!("Expected McpHttp action"),
         }
 
-        let act3 =
-            parse_args(["edgetop", "--mcp-listen", "127.0.0.1:9000"], &TEST_META).unwrap();
+        let act3 = parse_args(["edgetop", "--mcp-listen", "127.0.0.1:9000"], &TEST_META).unwrap();
         match act3 {
             CliAction::McpHttp(addr, _) => assert_eq!(addr, "127.0.0.1:9000"),
             _ => panic!("Expected McpHttp action"),
