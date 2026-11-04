@@ -241,6 +241,14 @@ pub fn run_stream<P: EdgePlatform, W: Write, F: FnMut() -> bool>(
             .as_ref()
             .and_then(|p| consume_mark_file(Path::new(p)));
 
+        if marker
+            .as_deref()
+            .map(|m| m.trim() == "STREAM_END" || m.contains("STREAM_END"))
+            .unwrap_or(false)
+        {
+            break;
+        }
+
         let mut ctx = TickContext {
             interval_ms: Some((elapsed_ms * 10.0).round() / 10.0),
             marker,
