@@ -143,9 +143,31 @@ pub fn handle_mcp_request<P: EdgePlatform>(
                     }))
                 }
                 "get_telemetry_snapshot" => {
+                    let include_raw_thermals = args
+                        .get("include_raw_thermals")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
                     let ctx = TickContext::default();
                     let snap = platform.collect_snapshot(&ctx);
-                    let text = serde_json::to_string_pretty(&snap).unwrap_or_default();
+                    let text = if include_raw_thermals {
+                        serde_json::to_string_pretty(&snap).unwrap_or_default()
+                    } else if let Ok(mut val) = serde_json::to_value(&snap) {
+                        if let Some(obj) = val.as_object_mut() {
+                            if let Some(pt) =
+                                obj.get_mut("power_thermals").and_then(|v| v.as_object_mut())
+                            {
+                                pt.remove("cpu_core_dts_c");
+                            }
+                            if let Some(th) =
+                                obj.get_mut("thermals").and_then(|v| v.as_object_mut())
+                            {
+                                th.remove("zones");
+                            }
+                        }
+                        serde_json::to_string_pretty(&val).unwrap_or_default()
+                    } else {
+                        serde_json::to_string_pretty(&snap).unwrap_or_default()
+                    };
                     Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -523,6 +545,7 @@ mod tests {
                 active_bottlenecks: vec![],
                 npu_status: "idle_online".to_string(),
                 thermal_headroom_c: Some(40),
+                thermal_status: None,
                 power_efficiency: None,
                 summary: "Healthy test state".to_string(),
                 recommendations: vec![],

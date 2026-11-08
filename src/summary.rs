@@ -99,6 +99,7 @@ pub struct SummaryAccumulator {
     pub net_rx_mb_s: Vec<f64>,
     pub net_tx_mb_s: Vec<f64>,
     pub temps: BTreeMap<String, Vec<f32>>,
+    pub thermal_status: Option<String>,
     pub prompt_tps: Vec<f32>,
     pub decode_tps: Vec<f32>,
     pub markers: Vec<(String, usize)>,
@@ -146,6 +147,10 @@ impl SummaryAccumulator {
 
         for (zone, temp) in &s.temps {
             self.temps.entry(zone.clone()).or_default().push(*temp);
+        }
+
+        if s.thermal_status.is_some() && self.thermal_status.is_none() {
+            self.thermal_status = s.thermal_status.clone();
         }
 
         if let Some(tps) = s.prompt_tps {
@@ -525,6 +530,11 @@ impl SummaryAccumulator {
             for (zone, vals) in &self.temps {
                 print_f32_row(&mut out, &format!("  {}", zone), vals, "C");
             }
+            if let Some(ref status) = self.thermal_status {
+                let _ = writeln!(out, "  status           : {}", status);
+            }
+        } else if let Some(ref status) = self.thermal_status {
+            let _ = writeln!(out, "Thermals           : {}", status);
         }
 
         let intervals = self.compute_marker_intervals();
@@ -602,6 +612,7 @@ impl SummaryAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AiDiagnostics;
 
     static TEST_META: PlatformMetadata = PlatformMetadata {
         binary_name: "test-ai",
@@ -851,6 +862,7 @@ mod tests {
             tracked_proc_little_threads: Some(2),
             tracked_proc_rss_mb: Some(4096),
             tracked_proc_eco_qos: Some(true),
+            thermal_status: None,
         };
 
         let s2 = SummarySample {
@@ -886,6 +898,7 @@ mod tests {
             tracked_proc_little_threads: Some(2),
             tracked_proc_rss_mb: Some(4096),
             tracked_proc_eco_qos: Some(true),
+            thermal_status: None,
         };
 
         acc.record_sample(&s1);
@@ -924,5 +937,42 @@ mod tests {
         assert!(report.contains("Threads: P/Big:4 LP-E/Little:2"));
         assert!(report.contains("WS: 4096 MB"));
         assert!(report.contains("[EcoQoS]"));
+    }
+
+    #[test]
+    fn test_thermal_status_propagation_and_formatting() {
+        let mut acc = SummaryAccumulator::default();
+        let s = SummarySample {
+            interval_secs: 0.2,
+            thermal_status: Some("temperature not available (not elevated)".to_string()),
+            temps: Vec::new(),
+            ..Default::default()
+        };
+        acc.record_sample(&s);
+        assert_eq!(
+            acc.thermal_status.as_deref(),
+            Some("temperature not available (not elevated)")
+        );
+
+        let report = acc.format_report(&TEST_META, 50.0, 0.2);
+        assert!(report.contains("Thermals           : temperature not available (not elevated)"));
+
+        // Verify AiDiagnostics serialization: omits thermal_headroom_c when None, serializes thermal_status
+        let diag = AiDiagnostics {
+            health_status: "Healthy".to_string(),
+            active_bottlenecks: vec![],
+            npu_status: "Intel AI Boost: nominal".to_string(),
+            thermal_headroom_c: None,
+            thermal_status: Some("temperature not available (not elevated)".to_string()),
+            power_efficiency: None,
+            summary: "All systems nominal".to_string(),
+            recommendations: vec![],
+        };
+        let json_val = serde_json::to_value(&diag).unwrap();
+        assert!(json_val.get("thermal_headroom_c").is_none());
+        assert_eq!(
+            json_val.get("thermal_status").and_then(|v| v.as_str()),
+            Some("temperature not available (not elevated)")
+        );
     }
 }

@@ -56,6 +56,8 @@ pub struct AiDiagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thermal_headroom_c: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub thermal_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub power_efficiency: Option<String>,
     pub summary: String,
     pub recommendations: Vec<String>,
@@ -102,6 +104,7 @@ pub struct SummarySample {
     pub net_rx_mb_s: f64,
     pub net_tx_mb_s: f64,
     pub temps: Vec<(String, f32)>,
+    pub thermal_status: Option<String>,
     pub accelerator_active: bool,
     pub accelerator_phase: AcceleratorPhase,
     pub is_heuristic: bool,
