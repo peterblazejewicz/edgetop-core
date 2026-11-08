@@ -8,6 +8,11 @@ pub mod mcp;
 pub mod schema;
 pub mod stream;
 pub mod summary;
+pub mod thermal_view;
+
+pub use thermal_view::{
+    RawThermalInputs, ThermalDisplayModel, ThermalTopology, ThermalZoneDisplay,
+};
 
 use serde::{Deserialize, Serialize};
 
