@@ -168,7 +168,10 @@ pub struct MarkerIntervalSummary {
 /// Core trait representing an edge hardware monitoring platform.
 pub trait EdgePlatform: Send + Sync {
     /// Associated strongly typed platform snapshot.
-    type Snapshot: Serialize + for<'de> Deserialize<'de> + Send + Sync + 'static;
+    ///
+    /// Only `Serialize` is needed: snapshots are written, never read back. (Up to 0.1.x this
+    /// also required `Deserialize`, which a snapshot with `&'static` fields cannot implement.)
+    type Snapshot: Serialize + Send + Sync + 'static;
 
     /// Platform identification and default configuration.
     fn metadata(&self) -> &PlatformMetadata;
