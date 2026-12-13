@@ -264,9 +264,12 @@ pub fn run_stream<P: EdgePlatform, W: Write, F: FnMut() -> bool>(
             .unwrap_or_default();
         let now_unix_ms = now_unix.as_millis() as u64;
 
-        let snapshot = platform.collect_snapshot(&ctx);
+        let mut snapshot = platform.collect_snapshot(&ctx);
         let curr_procs = platform.current_tracked_processes(&snapshot);
         ctx.events = tracker.update(&curr_procs, now_unix_ms);
+        if !ctx.events.is_empty() {
+            platform.attach_events(&mut snapshot, std::mem::take(&mut ctx.events));
+        }
 
         if opts.summary {
             let sample = platform.extract_summary_sample(&snapshot, opts.active_threshold_pct);
@@ -477,5 +480,107 @@ mod tests {
         assert!(out_str.contains("\"tick\":0"));
         assert!(out_str.contains("\"tick\":1"));
         assert!(out_str.contains("\"tick\":2"));
+    }
+
+    /// A platform whose tracked process list is scripted per tick.
+    struct ScriptedPlatform {
+        meta: crate::PlatformMetadata,
+        ticks: Vec<Vec<(u32, String)>>,
+        tick: usize,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct ScriptedSnapshot {
+        procs: Vec<(u32, String)>,
+        events: Vec<crate::ProcessLifecycleEvent>,
+    }
+
+    impl crate::EdgePlatform for ScriptedPlatform {
+        type Snapshot = ScriptedSnapshot;
+        fn metadata(&self) -> &crate::PlatformMetadata {
+            &self.meta
+        }
+        fn collect_snapshot(&mut self, _ctx: &crate::TickContext) -> ScriptedSnapshot {
+            let procs = self.ticks.get(self.tick).cloned().unwrap_or_default();
+            self.tick += 1;
+            ScriptedSnapshot {
+                procs,
+                events: Vec::new(),
+            }
+        }
+        fn extract_summary_sample(&self, _s: &ScriptedSnapshot, _t: f32) -> crate::SummarySample {
+            crate::SummarySample::default()
+        }
+        fn extract_diagnostics(&self, _s: &ScriptedSnapshot) -> crate::AiDiagnostics {
+            crate::AiDiagnostics::default()
+        }
+        fn schema_json(&self) -> &'static str {
+            "{}"
+        }
+        fn schema_fields(&self) -> &'static [crate::SchemaField] {
+            &[]
+        }
+        fn format_oneshot(&self, _s: &ScriptedSnapshot) -> String {
+            String::new()
+        }
+        fn current_tracked_processes(&self, s: &ScriptedSnapshot) -> Vec<(u32, String)> {
+            s.procs.clone()
+        }
+        fn attach_events(
+            &self,
+            s: &mut ScriptedSnapshot,
+            events: Vec<crate::ProcessLifecycleEvent>,
+        ) {
+            s.events = events;
+        }
+    }
+
+    #[test]
+    fn test_run_stream_writes_lifecycle_events() {
+        let llama = (42, "llama-server".to_string());
+        let mut platform = ScriptedPlatform {
+            meta: crate::PlatformMetadata {
+                binary_name: "testtop",
+                board_name: "Mock Board",
+                description: "Mock Monitor",
+                version: "0.1.0",
+                default_idle_baseline_w: 10.0,
+                default_stream_interval_ms: 20,
+                mcp_server_name: "testtop-mcp",
+                mcp_scheme: "testtop",
+                default_mark_file: "/tmp/mock.mark",
+                accelerator_name: "Mock NPU",
+            },
+            ticks: vec![vec![], vec![llama.clone()], vec![llama], vec![]],
+            tick: 0,
+        };
+        let opts = StreamOptions {
+            interval_ms: 20,
+            ..StreamOptions::default()
+        };
+        let mut out = Vec::new();
+        let mut ticks = 0;
+        run_stream(&mut platform, &opts, &mut out, || {
+            ticks += 1;
+            ticks > 4
+        });
+        let lines: Vec<serde_json::Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let events: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| format!("{}:{}", e["event"].as_str().unwrap(), e["pid"]))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect();
+        assert_eq!(events, vec!["", "started:42", "", "exited:42"]);
     }
 }

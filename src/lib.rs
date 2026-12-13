@@ -200,6 +200,13 @@ pub trait EdgePlatform: Send + Sync {
         Vec::new()
     }
 
+    /// Put the process lifecycle events of this tick into the snapshot.
+    ///
+    /// The stream loop knows the events only after the snapshot is collected (they come from
+    /// [`EdgePlatform::current_tracked_processes`]), so it hands them over here before the
+    /// snapshot is written. The default drops them.
+    fn attach_events(&self, _snapshot: &mut Self::Snapshot, _events: Vec<ProcessLifecycleEvent>) {}
+
     /// Calibrate idle power baseline at startup.
     fn calibrate_idle_baseline(&mut self) {}
 
