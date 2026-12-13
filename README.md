@@ -10,5 +10,8 @@ Cross-platform core library for edge hardware telemetry and monitoring (`ventop-
 - **File Cache**: Descriptor caching, negative lookup cache (5s), error eviction, root redirection.
 - **CLI Engine**: Parameterized CLI argument parsing, help, and schema formatting.
 
+## Release history
+See [CHANGELOG.md](CHANGELOG.md).
+
 ## License
 MIT OR Apache-2.0
