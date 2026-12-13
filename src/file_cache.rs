@@ -118,7 +118,7 @@ pub fn read_cached_file(path: &str) -> std::io::Result<String> {
                 entry.remove();
                 return read_fresh_and_cache(map, &resolved_str);
             }
-            match read_into_string_fast(file) {
+            match read_string(file, needs_read_until_eof(&resolved_str)) {
                 Ok(content) => Ok(content),
                 Err(_) => {
                     entry.remove();
@@ -131,10 +131,20 @@ pub fn read_cached_file(path: &str) -> std::io::Result<String> {
 }
 
 /// Fast single-buffer read avoiding `File::read_to_string`'s internal `statx` syscalls.
+///
+/// Stops at the first short read, which is right for a sysfs attribute (one value, at most a
+/// page) but cuts procfs files: see [`read_cached_file`], which reads procfs paths to EOF.
 pub fn read_into_string_fast(file: &mut File) -> std::io::Result<String> {
+    read_string(file, false)
+}
+
+/// A short read ends the file only for sysfs attributes. procfs seq_files return whole lines per
+/// `read`, so a short read does not mean EOF: `/proc/interrupts` (about 20 KB on a Ventuno Q)
+/// comes back in about 4 KB pieces. With `until_eof`, read on until `read` returns 0.
+fn read_string<R: Read>(file: &mut R, until_eof: bool) -> std::io::Result<String> {
     let mut buf = [0u8; 4096];
     let n = file.read(&mut buf)?;
-    if n < buf.len() {
+    if n == 0 || (n < buf.len() && !until_eof) {
         return Ok(String::from_utf8_lossy(&buf[..n]).into_owned());
     }
     let mut vec = Vec::with_capacity(8192);
@@ -145,11 +155,16 @@ pub fn read_into_string_fast(file: &mut File) -> std::io::Result<String> {
             break;
         }
         vec.extend_from_slice(&buf[..m]);
-        if m < buf.len() {
+        if m < buf.len() && !until_eof {
             break;
         }
     }
     Ok(String::from_utf8_lossy(&vec).into_owned())
+}
+
+/// procfs files (seq_file) must be read until EOF; see [`read_string`].
+fn needs_read_until_eof(path: &str) -> bool {
+    path.starts_with("/proc/") || path.contains("/proc/")
 }
 
 /// Helper function to open a file fresh, read its contents, and store the descriptor in cache upon success.
@@ -184,7 +199,7 @@ fn read_fresh_and_cache(map: &mut HashMap<String, File>, path: &str) -> std::io:
             return Err(e);
         }
     };
-    let content = read_into_string_fast(&mut file)?;
+    let content = read_string(&mut file, needs_read_until_eof(path))?;
     map.insert(path.to_string(), file);
     Ok(content)
 }
@@ -211,6 +226,49 @@ mod tests {
         let lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_file_cache();
         lock
+    }
+
+    /// A reader that returns at most `chunk` bytes per call, like a procfs seq_file.
+    struct ShortReader {
+        data: Vec<u8>,
+        pos: usize,
+        chunk: usize,
+    }
+
+    impl Read for ShortReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.chunk.min(buf.len()).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn test_read_until_eof_survives_short_reads() {
+        let text: String = (0..400)
+            .map(|i| format!("{:3}: line of an interrupts table\n", i))
+            .collect();
+        let mut seq = ShortReader {
+            data: text.clone().into_bytes(),
+            pos: 0,
+            chunk: 4083,
+        };
+        assert_eq!(read_string(&mut seq, true).unwrap(), text);
+
+        // The sysfs fast path stops at the first short read.
+        let mut seq = ShortReader {
+            data: text.clone().into_bytes(),
+            pos: 0,
+            chunk: 4083,
+        };
+        assert_eq!(read_string(&mut seq, false).unwrap().len(), 4083);
+
+        assert!(needs_read_until_eof("/proc/interrupts"));
+        assert!(needs_read_until_eof("/tmp/fixture/proc/interrupts"));
+        assert!(!needs_read_until_eof(
+            "/sys/class/hwmon/hwmon5/power1_input"
+        ));
     }
 
     #[test]

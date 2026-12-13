@@ -92,15 +92,15 @@ impl ThermalDisplayModel {
                         zones.push(ThermalZoneDisplay {
                             label: "CPU/GPU/NPU".to_string(),
                             short_label: "SoC".to_string(),
-                            value_str: primary_soc_c
-                                .map(|t| format!("{:.0}°C", t))
-                                .unwrap_or_else(|| {
+                            value_str: primary_soc_c.map(|t| format!("{:.0}°C", t)).unwrap_or_else(
+                                || {
                                     if not_elevated {
                                         "- (not elevated)".to_string()
                                     } else {
                                         "-".to_string()
                                     }
-                                }),
+                                },
+                            ),
                             temp_c: primary_soc_c.map(|t| t.round() as i32),
                             is_shared_domain: true,
                         });
@@ -109,15 +109,15 @@ impl ThermalDisplayModel {
                         zones.push(ThermalZoneDisplay {
                             label: "CPU/NPU".to_string(),
                             short_label: "CPU".to_string(),
-                            value_str: primary_soc_c
-                                .map(|t| format!("{:.0}°C", t))
-                                .unwrap_or_else(|| {
+                            value_str: primary_soc_c.map(|t| format!("{:.0}°C", t)).unwrap_or_else(
+                                || {
                                     if not_elevated {
                                         "- (not elevated)".to_string()
                                     } else {
                                         "-".to_string()
                                     }
-                                }),
+                                },
+                            ),
                             temp_c: primary_soc_c.map(|t| t.round() as i32),
                             is_shared_domain: true,
                         });
