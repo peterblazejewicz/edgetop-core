@@ -5,6 +5,8 @@ use crate::{EdgePlatform, TickContext};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Handle a single MCP JSON-RPC 2.0 request and return an optional JSON-RPC response.
@@ -132,7 +134,7 @@ pub fn handle_mcp_request<P: EdgePlatform>(
                         "board": meta.board_name,
                         "ai_diagnostics": diag,
                     });
-                    let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                    let text = serde_json::to_string(&payload).unwrap_or_default();
                     Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -150,11 +152,12 @@ pub fn handle_mcp_request<P: EdgePlatform>(
                     let ctx = TickContext::default();
                     let snap = platform.collect_snapshot(&ctx);
                     let text = if include_raw_thermals {
-                        serde_json::to_string_pretty(&snap).unwrap_or_default()
+                        serde_json::to_string(&snap).unwrap_or_default()
                     } else if let Ok(mut val) = serde_json::to_value(&snap) {
                         if let Some(obj) = val.as_object_mut() {
-                            if let Some(pt) =
-                                obj.get_mut("power_thermals").and_then(|v| v.as_object_mut())
+                            if let Some(pt) = obj
+                                .get_mut("power_thermals")
+                                .and_then(|v| v.as_object_mut())
                             {
                                 pt.remove("cpu_core_dts_c");
                             }
@@ -164,9 +167,9 @@ pub fn handle_mcp_request<P: EdgePlatform>(
                                 th.remove("zones");
                             }
                         }
-                        serde_json::to_string_pretty(&val).unwrap_or_default()
+                        serde_json::to_string(&val).unwrap_or_default()
                     } else {
-                        serde_json::to_string_pretty(&snap).unwrap_or_default()
+                        serde_json::to_string(&snap).unwrap_or_default()
                     };
                     Some(json!({
                         "jsonrpc": "2.0",
@@ -271,7 +274,7 @@ pub fn handle_mcp_request<P: EdgePlatform>(
                 let ctx = TickContext::default();
                 let snap = platform.collect_snapshot(&ctx);
                 let diag = platform.extract_diagnostics(&snap);
-                let text = serde_json::to_string_pretty(&diag).unwrap_or_default();
+                let text = serde_json::to_string(&diag).unwrap_or_default();
                 Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -286,7 +289,7 @@ pub fn handle_mcp_request<P: EdgePlatform>(
             } else if uri == snap_uri {
                 let ctx = TickContext::default();
                 let snap = platform.collect_snapshot(&ctx);
-                let text = serde_json::to_string_pretty(&snap).unwrap_or_default();
+                let text = serde_json::to_string(&snap).unwrap_or_default();
                 Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -369,27 +372,37 @@ pub fn run_mcp_stdio<P: EdgePlatform>(platform: &mut P, mark_file: Option<&str>)
     }
 }
 
-/// Handle a single incoming HTTP connection for MCP JSON-RPC, status, or SSE stream.
-pub fn handle_http_connection<P: EdgePlatform>(
-    mut stream: TcpStream,
-    platform: &mut P,
-    stream_interval_ms: u64,
-    mark_file: Option<&str>,
-) -> std::io::Result<()> {
+/// Most SSE streams served at once by [`run_mcp_http_server`]; one more gets `503`.
+pub const MAX_SSE_STREAMS: usize = 4;
+
+/// The request line and headers of one HTTP request; the body stays in `reader`.
+struct HttpRequest {
+    method: String,
+    path: String,
+    content_length: usize,
+    reader: BufReader<TcpStream>,
+}
+
+impl HttpRequest {
+    fn is_sse(&self) -> bool {
+        self.method == "GET"
+            && (self.path.starts_with("/sse") || self.path.starts_with("/mcp/stream"))
+    }
+}
+
+fn read_http_request(stream: &TcpStream) -> std::io::Result<Option<HttpRequest>> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut reader = BufReader::new(stream.try_clone()?);
 
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
+        return Ok(None);
     }
-
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
-        return Ok(());
+        return Ok(None);
     }
-    let method = parts[0];
-    let path = parts[1];
+    let (method, path) = (parts[0].to_string(), parts[1].to_string());
 
     let mut content_length = 0usize;
     loop {
@@ -402,6 +415,60 @@ pub fn handle_http_connection<P: EdgePlatform>(
             content_length = rest.trim().parse::<usize>().unwrap_or(0);
         }
     }
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        content_length,
+        reader,
+    }))
+}
+
+fn lock_platform<'a, 'p, P>(
+    platform: &'a Mutex<&'p mut P>,
+) -> std::sync::MutexGuard<'a, &'p mut P> {
+    platform.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Send `/sse` telemetry frames until the client goes away. The platform is locked only while
+/// a snapshot is collected, so other requests are answered between frames.
+fn serve_sse<P: EdgePlatform>(
+    mut stream: TcpStream,
+    platform: &Mutex<&mut P>,
+    stream_interval_ms: u64,
+) -> std::io::Result<()> {
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+    stream.write_all(header.as_bytes())?;
+    stream.flush()?;
+
+    let interval_ms = stream_interval_ms.max(50);
+    loop {
+        let snap = {
+            let mut p = lock_platform(platform);
+            p.collect_snapshot(&TickContext::default())
+        };
+        let event_payload = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/telemetry",
+            "params": snap
+        });
+        let data = serde_json::to_string(&event_payload).unwrap_or_default();
+        let frame = format!("event: telemetry\ndata: {}\n\n", data);
+        if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(interval_ms));
+    }
+    Ok(())
+}
+
+/// Answer one request that is not an SSE stream.
+fn respond<P: EdgePlatform>(
+    mut stream: TcpStream,
+    mut req: HttpRequest,
+    platform: &Mutex<&mut P>,
+    mark_file: Option<&str>,
+) -> std::io::Result<()> {
+    let (method, path) = (req.method.as_str(), req.path.as_str());
 
     if method == "OPTIONS" {
         let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n\r\n";
@@ -410,16 +477,17 @@ pub fn handle_http_connection<P: EdgePlatform>(
     }
 
     if method == "GET" && (path == "/health" || path == "/status") {
-        let ctx = TickContext::default();
-        let snap = platform.collect_snapshot(&ctx);
-        let diag = platform.extract_diagnostics(&snap);
-        let meta = platform.metadata();
-        let body = serde_json::to_string(&json!({
-            "status": "ok",
-            "version": meta.version,
-            "ai_diagnostics": diag
-        }))
-        .unwrap_or_default();
+        let body = {
+            let mut p = lock_platform(platform);
+            let snap = p.collect_snapshot(&TickContext::default());
+            let diag = p.extract_diagnostics(&snap);
+            serde_json::to_string(&json!({
+                "status": "ok",
+                "version": p.metadata().version,
+                "ai_diagnostics": diag
+            }))
+            .unwrap_or_default()
+        };
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
@@ -429,37 +497,16 @@ pub fn handle_http_connection<P: EdgePlatform>(
         return Ok(());
     }
 
-    if method == "GET" && (path.starts_with("/sse") || path.starts_with("/mcp/stream")) {
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
-        stream.write_all(header.as_bytes())?;
-        stream.flush()?;
-
-        let interval_ms = stream_interval_ms.max(50);
-        loop {
-            let ctx = TickContext::default();
-            let snap = platform.collect_snapshot(&ctx);
-            let event_payload = json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/telemetry",
-                "params": snap
-            });
-            let data = serde_json::to_string(&event_payload).unwrap_or_default();
-            let frame = format!("event: telemetry\ndata: {}\n\n", data);
-            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(interval_ms));
-        }
-        return Ok(());
-    }
-
     if method == "POST" {
-        let mut body_buf = vec![0u8; content_length.min(1024 * 1024)];
-        reader.read_exact(&mut body_buf)?;
+        let mut body_buf = vec![0u8; req.content_length.min(1024 * 1024)];
+        req.reader.read_exact(&mut body_buf)?;
         let body_str = String::from_utf8_lossy(&body_buf);
         let resp_val = match serde_json::from_str::<Value>(&body_str) {
-            Ok(req) => handle_mcp_request(platform, &req, mark_file)
-                .unwrap_or_else(|| json!({"jsonrpc": "2.0", "status": "accepted"})),
+            Ok(rpc) => {
+                let mut p = lock_platform(platform);
+                handle_mcp_request(&mut **p, &rpc, mark_file)
+                    .unwrap_or_else(|| json!({"jsonrpc": "2.0", "status": "accepted"}))
+            }
             Err(e) => json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
@@ -481,7 +528,31 @@ pub fn handle_http_connection<P: EdgePlatform>(
     Ok(())
 }
 
+/// Handle a single incoming HTTP connection for MCP JSON-RPC, status, or SSE stream.
+///
+/// An SSE request is served on the calling thread until the client goes away; use
+/// [`run_mcp_http_server`] to serve other clients at the same time.
+pub fn handle_http_connection<P: EdgePlatform>(
+    stream: TcpStream,
+    platform: &mut P,
+    stream_interval_ms: u64,
+    mark_file: Option<&str>,
+) -> std::io::Result<()> {
+    let Some(req) = read_http_request(&stream)? else {
+        return Ok(());
+    };
+    let platform = Mutex::new(platform);
+    if req.is_sse() {
+        serve_sse(stream, &platform, stream_interval_ms)
+    } else {
+        respond(stream, req, &platform, mark_file)
+    }
+}
+
 /// Run headless MCP network server (HTTP JSON-RPC 2.0 + Server-Sent Events `/sse` streaming).
+///
+/// Each SSE stream runs on its own thread (at most [`MAX_SSE_STREAMS`]; one more gets `503`
+/// with `Retry-After`), so a connected stream does not block POST or health requests.
 pub fn run_mcp_http_server<P: EdgePlatform>(
     platform: &mut P,
     bind_addr: &str,
@@ -489,16 +560,51 @@ pub fn run_mcp_http_server<P: EdgePlatform>(
     mark_file: Option<&str>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr)?;
-    let meta = platform.metadata();
     eprintln!(
         "[{} MCP] Listening on http://{} (POST /mcp for JSON-RPC, GET /sse for live telemetry stream)",
-        meta.mcp_server_name, bind_addr
+        platform.metadata().mcp_server_name,
+        bind_addr
     );
-
-    for stream in listener.incoming().flatten() {
-        let _ = handle_http_connection(stream, platform, stream_interval_ms, mark_file);
-    }
+    serve_listener(listener, platform, stream_interval_ms, mark_file);
     Ok(())
+}
+
+fn serve_listener<P: EdgePlatform>(
+    listener: TcpListener,
+    platform: &mut P,
+    stream_interval_ms: u64,
+    mark_file: Option<&str>,
+) {
+    let platform = Mutex::new(platform);
+    let sse_streams = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for stream in listener.incoming().flatten() {
+            let Ok(Some(req)) = read_http_request(&stream) else {
+                continue;
+            };
+            if !req.is_sse() {
+                let _ = respond(stream, req, &platform, mark_file);
+                continue;
+            }
+            if sse_streams.fetch_add(1, Ordering::SeqCst) >= MAX_SSE_STREAMS {
+                sse_streams.fetch_sub(1, Ordering::SeqCst);
+                let mut stream = stream;
+                let busy = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(busy.as_bytes());
+                continue;
+            }
+            let (platform, sse_streams) = (&platform, &sse_streams);
+            let spawned = std::thread::Builder::new()
+                .name("mcp-sse".into())
+                .spawn_scoped(scope, move || {
+                    let _ = serve_sse(stream, platform, stream_interval_ms);
+                    sse_streams.fetch_sub(1, Ordering::SeqCst);
+                });
+            if spawned.is_err() {
+                sse_streams.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -812,5 +918,57 @@ mod tests {
         assert!(response.contains("Healthy test state"));
 
         server_thread.join().unwrap();
+    }
+
+    fn read_sse_head(client: &mut TcpStream) -> String {
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let n = client.read(&mut buf).unwrap_or(0);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+
+    #[test]
+    fn test_mcp_http_sse_does_not_block_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The server never returns; the thread ends with the test process.
+        std::thread::spawn(move || {
+            let mut platform = make_test_platform();
+            serve_listener(listener, &mut platform, 100, None);
+        });
+
+        let sse_request = b"GET /sse HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let mut streams = Vec::new();
+        for _ in 0..MAX_SSE_STREAMS {
+            let mut sse = TcpStream::connect(addr).unwrap();
+            sse.write_all(sse_request).unwrap();
+            assert!(read_sse_head(&mut sse).contains("text/event-stream"));
+            streams.push(sse);
+        }
+
+        // A POST is answered while all SSE streams are open.
+        let body = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+        let mut post = TcpStream::connect(addr).unwrap();
+        post.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        post.write_all(
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut response = String::new();
+        post.read_to_string(&mut response).unwrap();
+        assert!(response.contains("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("\"id\":7"), "{response}");
+
+        // One stream more than the cap is refused.
+        let mut extra = TcpStream::connect(addr).unwrap();
+        extra.write_all(sse_request).unwrap();
+        assert!(read_sse_head(&mut extra).contains("503"));
     }
 }
