@@ -203,6 +203,51 @@ pub trait EdgePlatform: Send + Sync {
         Vec::new()
     }
 
+    /// The text of the `get_ai_diagnostics` MCP tool, as JSON.
+    ///
+    /// The default sends the time, the board name and [`EdgePlatform::extract_diagnostics`].
+    /// Override it to add board-specific headline metrics for the agent.
+    fn mcp_diagnostics_payload(&self, snapshot: &Self::Snapshot) -> serde_json::Value {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        serde_json::json!({
+            "timestamp_unix_ms": now_ms,
+            "board": self.metadata().board_name,
+            "ai_diagnostics": self.extract_diagnostics(snapshot),
+        })
+    }
+
+    /// The snapshot sent by the `get_telemetry_snapshot` MCP tool and the
+    /// `<scheme>://telemetry/snapshot` resource, as JSON.
+    ///
+    /// `include_raw_thermals` is the tool argument, `None` when the client did not give it and
+    /// for the resource. The default sends the full snapshot; with `Some(false)` it drops
+    /// `power_thermals.cpu_core_dts_c` and `thermals.zones`. Override it when the raw sensor
+    /// fields have other names, or should be left out by default to keep agent payloads small.
+    fn mcp_snapshot_payload(
+        &self,
+        snapshot: &Self::Snapshot,
+        include_raw_thermals: Option<bool>,
+    ) -> serde_json::Value {
+        let mut val = serde_json::to_value(snapshot).unwrap_or_default();
+        if include_raw_thermals == Some(false) {
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(pt) = obj
+                    .get_mut("power_thermals")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    pt.remove("cpu_core_dts_c");
+                }
+                if let Some(th) = obj.get_mut("thermals").and_then(|v| v.as_object_mut()) {
+                    th.remove("zones");
+                }
+            }
+        }
+        val
+    }
+
     /// Put the process lifecycle events of this tick into the snapshot.
     ///
     /// The stream loop knows the events only after the snapshot is collected (they come from

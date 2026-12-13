@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Handle a single MCP JSON-RPC 2.0 request and return an optional JSON-RPC response.
 /// Notifications (requests without an `id`) return `None`.
@@ -120,20 +120,8 @@ pub fn handle_mcp_request<P: EdgePlatform>(
 
             match tool_name {
                 "get_ai_diagnostics" => {
-                    let ctx = TickContext::default();
-                    let snap = platform.collect_snapshot(&ctx);
-                    let diag = platform.extract_diagnostics(&snap);
-
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-
-                    let payload = json!({
-                        "timestamp_unix_ms": now_ms,
-                        "board": meta.board_name,
-                        "ai_diagnostics": diag,
-                    });
+                    let snap = platform.collect_snapshot(&TickContext::default());
+                    let payload = platform.mcp_diagnostics_payload(&snap);
                     let text = serde_json::to_string(&payload).unwrap_or_default();
                     Some(json!({
                         "jsonrpc": "2.0",
@@ -145,32 +133,13 @@ pub fn handle_mcp_request<P: EdgePlatform>(
                     }))
                 }
                 "get_telemetry_snapshot" => {
-                    let include_raw_thermals = args
-                        .get("include_raw_thermals")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    let ctx = TickContext::default();
-                    let snap = platform.collect_snapshot(&ctx);
-                    let text = if include_raw_thermals {
-                        serde_json::to_string(&snap).unwrap_or_default()
-                    } else if let Ok(mut val) = serde_json::to_value(&snap) {
-                        if let Some(obj) = val.as_object_mut() {
-                            if let Some(pt) = obj
-                                .get_mut("power_thermals")
-                                .and_then(|v| v.as_object_mut())
-                            {
-                                pt.remove("cpu_core_dts_c");
-                            }
-                            if let Some(th) =
-                                obj.get_mut("thermals").and_then(|v| v.as_object_mut())
-                            {
-                                th.remove("zones");
-                            }
-                        }
-                        serde_json::to_string(&val).unwrap_or_default()
-                    } else {
-                        serde_json::to_string(&snap).unwrap_or_default()
-                    };
+                    let include_raw_thermals =
+                        args.get("include_raw_thermals").and_then(|v| v.as_bool());
+                    let snap = platform.collect_snapshot(&TickContext::default());
+                    let text = serde_json::to_string(
+                        &platform.mcp_snapshot_payload(&snap, include_raw_thermals),
+                    )
+                    .unwrap_or_default();
                     Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -289,7 +258,8 @@ pub fn handle_mcp_request<P: EdgePlatform>(
             } else if uri == snap_uri {
                 let ctx = TickContext::default();
                 let snap = platform.collect_snapshot(&ctx);
-                let text = serde_json::to_string(&snap).unwrap_or_default();
+                let text = serde_json::to_string(&platform.mcp_snapshot_payload(&snap, None))
+                    .unwrap_or_default();
                 Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
