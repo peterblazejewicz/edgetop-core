@@ -82,10 +82,66 @@ pub fn is_end_marker(label: &str) -> bool {
         || lower == "complete"
 }
 
+/// The fields of one sample that the marker-interval report reads, without strings.
+///
+/// A long `--summary` run keeps one of these per tick after the first marker, so it holds only
+/// numbers: the tracked process name is an index into
+/// [`SummaryAccumulator::tracked_proc_names`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PhaseRecord {
+    pub interval_secs: f64,
+    pub power_w: Option<f64>,
+    pub fan_rpm: Option<u32>,
+    pub cpu_big_pct: f32,
+    pub cpu_little_pct: f32,
+    pub accelerator_phase: AcceleratorPhase,
+    pub prompt_tokens_processed: u32,
+    pub tokens_decoded: u32,
+    pub prompt_tps: Option<f32>,
+    pub decode_tps: Option<f32>,
+    /// Index into [`SummaryAccumulator::tracked_proc_names`].
+    pub tracked_proc: Option<u32>,
+    pub tracked_proc_cpu_pct: Option<f32>,
+    pub tracked_proc_big_cpu_pct: Option<f32>,
+    pub tracked_proc_little_cpu_pct: Option<f32>,
+    pub tracked_proc_big_threads: Option<u32>,
+    pub tracked_proc_little_threads: Option<u32>,
+    pub tracked_proc_rss_mb: Option<u64>,
+    pub tracked_proc_eco_qos: Option<bool>,
+}
+
+impl PhaseRecord {
+    fn from_sample(s: &SummarySample, tracked_proc: Option<u32>) -> Self {
+        Self {
+            interval_secs: s.interval_secs,
+            power_w: s.power_w,
+            fan_rpm: s.fan_rpm,
+            cpu_big_pct: s.cpu_big_pct,
+            cpu_little_pct: s.cpu_little_pct,
+            accelerator_phase: s.accelerator_phase,
+            prompt_tokens_processed: s.prompt_tokens_processed,
+            tokens_decoded: s.tokens_decoded,
+            prompt_tps: s.prompt_tps,
+            decode_tps: s.decode_tps,
+            tracked_proc,
+            tracked_proc_cpu_pct: s.tracked_proc_cpu_pct,
+            tracked_proc_big_cpu_pct: s.tracked_proc_big_cpu_pct,
+            tracked_proc_little_cpu_pct: s.tracked_proc_little_cpu_pct,
+            tracked_proc_big_threads: s.tracked_proc_big_threads,
+            tracked_proc_little_threads: s.tracked_proc_little_threads,
+            tracked_proc_rss_mb: s.tracked_proc_rss_mb,
+            tracked_proc_eco_qos: s.tracked_proc_eco_qos,
+        }
+    }
+}
+
 /// Statistical accumulator computing min, median, p90, max percentiles across hardware metrics.
 #[derive(Debug, Default)]
 pub struct SummaryAccumulator {
-    pub samples: Vec<SummarySample>,
+    /// One [`PhaseRecord`] per sample from the first marker on, for
+    /// [`SummaryAccumulator::compute_marker_intervals`]. Empty while no marker has arrived:
+    /// the report never reads samples before the first marker.
+    pub phase_records: Vec<PhaseRecord>,
     pub power_watts: Vec<f64>,
     pub fan_rpms: Vec<u32>,
     pub cpu_total: Vec<f32>,
@@ -106,6 +162,8 @@ pub struct SummaryAccumulator {
     pub total_samples: usize,
     pub accelerator_active_samples: usize,
     pub accelerator_active_and_tracked_busy_samples: usize,
+    /// Distinct tracked process names, in the order first seen ([`PhaseRecord::tracked_proc`]
+    /// is an index into this list).
     pub tracked_proc_names: Vec<String>,
     pub proc_cpu_pcts: Vec<f32>,
     pub proc_big_cpu_pcts: Vec<f32>,
@@ -120,19 +178,18 @@ impl SummaryAccumulator {
     pub fn record_sample(&mut self, s: &SummarySample) {
         let sample_idx = self.total_samples;
         self.total_samples += 1;
-        // Phase reports read only the numbers and the tracked process name of each sample.
-        // Temperatures, thermal status and markers are kept once in the fields below, so the
-        // stored copy leaves them out: they were most of the memory a long --summary run grows by.
-        self.samples.push(SummarySample {
-            temps: Vec::new(),
-            thermal_status: None,
-            marker: None,
-            tracked_proc_name: s.tracked_proc_name.clone(),
-            ..*s
-        });
 
         if let Some(ref m) = s.marker {
             self.markers.push((m.clone(), sample_idx));
+        }
+
+        let tracked_proc = s
+            .tracked_proc_name
+            .as_deref()
+            .map(|name| self.tracked_proc_index(name));
+        if !self.markers.is_empty() {
+            self.phase_records
+                .push(PhaseRecord::from_sample(s, tracked_proc));
         }
 
         if let Some(w) = s.power_w {
@@ -180,9 +237,6 @@ impl SummaryAccumulator {
             }
         }
 
-        if let Some(ref name) = s.tracked_proc_name {
-            self.tracked_proc_names.push(name.clone());
-        }
         if let Some(v) = s.tracked_proc_cpu_pct {
             self.proc_cpu_pcts.push(v);
         }
@@ -203,6 +257,17 @@ impl SummaryAccumulator {
         }
         if let Some(v) = s.tracked_proc_eco_qos {
             self.proc_eco_qos_flags.push(v);
+        }
+    }
+
+    /// Position of `name` in `tracked_proc_names`, added on first sight.
+    fn tracked_proc_index(&mut self, name: &str) -> u32 {
+        match self.tracked_proc_names.iter().position(|n| n == name) {
+            Some(i) => i as u32,
+            None => {
+                self.tracked_proc_names.push(name.to_string());
+                (self.tracked_proc_names.len() - 1) as u32
+            }
         }
     }
 
@@ -229,7 +294,13 @@ impl SummaryAccumulator {
             return intervals;
         }
 
-        let mut cur_start = self.markers[0].1;
+        // Sample indices are absolute; phase_records[0] is the sample of the first marker.
+        let base = self.markers[0].1;
+        let records = &self.phase_records;
+        let n = base + records.len();
+        let phase_at = |idx: usize| records[idx - base].accelerator_phase;
+
+        let mut cur_start = base;
 
         for i in 0..self.markers.len() {
             let (m_curr_label, _) = &self.markers[i];
@@ -237,27 +308,25 @@ impl SummaryAccumulator {
                 let (next_l, next_s) = &self.markers[i + 1];
                 (next_l.as_str(), *next_s, is_end_marker(next_l))
             } else {
-                ("STREAM_END", self.samples.len(), false)
+                ("STREAM_END", n, false)
             };
 
-            let start_idx = cur_start.min(self.samples.len());
+            let start_idx = cur_start.min(n);
             let end_idx = if is_next_end
-                || (next_idx < self.samples.len()
-                    && self.samples[next_idx].accelerator_phase
-                        == AcceleratorPhase::TokenGeneration
-                    && (next_idx + 1 >= self.samples.len()
-                        || self.samples[next_idx + 1].accelerator_phase
-                            != AcceleratorPhase::TokenGeneration))
+                || (next_idx < n
+                    && phase_at(next_idx) == AcceleratorPhase::TokenGeneration
+                    && (next_idx + 1 >= n
+                        || phase_at(next_idx + 1) != AcceleratorPhase::TokenGeneration))
             {
-                (next_idx + 1).min(self.samples.len())
+                (next_idx + 1).min(n)
             } else {
-                next_idx.min(self.samples.len())
+                next_idx.min(n)
             };
 
             cur_start = end_idx;
 
-            let slice = if start_idx < self.samples.len() && end_idx > start_idx {
-                &self.samples[start_idx..end_idx]
+            let slice = if start_idx < n && end_idx > start_idx {
+                &records[start_idx - base..end_idx - base]
             } else {
                 &[]
             };
@@ -310,7 +379,10 @@ impl SummaryAccumulator {
                 .filter_map(|s| s.decode_tps)
                 .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
-            let tracked_proc_name = slice.iter().find_map(|s| s.tracked_proc_name.clone());
+            let tracked_proc_name = slice
+                .iter()
+                .find_map(|s| s.tracked_proc)
+                .and_then(|i| self.tracked_proc_names.get(i as usize).cloned());
 
             let slice_proc_cpu: Vec<f32> = slice
                 .iter()
@@ -784,23 +856,93 @@ mod tests {
     }
 
     #[test]
-    fn test_stored_samples_leave_out_strings_kept_elsewhere() {
+    fn test_no_phase_records_before_the_first_marker() {
         let mut acc = SummaryAccumulator::default();
-        acc.record_sample(&SummarySample {
-            temps: vec![("CPU".to_string(), 41.0), ("GPU".to_string(), 39.0)],
-            thermal_status: Some("nominal".to_string()),
-            marker: Some("decode".to_string()),
+        let tick = SummarySample {
+            temps: vec![("CPU".to_string(), 41.0)],
             tracked_proc_name: Some("llama-server".to_string()),
-            cpu_big_pct: 20.0,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            acc.record_sample(&tick);
+        }
+        assert!(
+            acc.phase_records.is_empty(),
+            "nothing to report before a marker"
+        );
+        assert_eq!(acc.tracked_proc_names, vec!["llama-server".to_string()]);
+        assert_eq!(acc.temps["CPU"].len(), 3);
+        assert_eq!(acc.total_samples, 3);
+
+        acc.record_sample(&SummarySample {
+            marker: Some("start".to_string()),
+            tracked_proc_name: Some("whisper".to_string()),
             ..Default::default()
         });
-        let kept = &acc.samples[0];
-        assert!(kept.temps.is_empty() && kept.thermal_status.is_none() && kept.marker.is_none());
-        assert_eq!(kept.tracked_proc_name.as_deref(), Some("llama-server"));
-        assert_eq!(kept.cpu_big_pct, 20.0);
-        assert_eq!(acc.temps["CPU"], vec![41.0]);
-        assert_eq!(acc.thermal_status.as_deref(), Some("nominal"));
-        assert_eq!(acc.markers, vec![("decode".to_string(), 0)]);
+        acc.record_sample(&tick);
+        assert_eq!(acc.phase_records.len(), 2);
+        assert_eq!(acc.phase_records[0].tracked_proc, Some(1));
+        assert_eq!(acc.phase_records[1].tracked_proc, Some(0));
+        assert_eq!(
+            acc.tracked_proc_names,
+            vec!["llama-server".to_string(), "whisper".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_marker_intervals_after_unmarked_samples() {
+        let mut acc = SummaryAccumulator::default();
+        for _ in 0..5 {
+            acc.record_sample(&SummarySample {
+                interval_secs: 1.0,
+                cpu_big_pct: 99.0,
+                tokens_decoded: 9999,
+                ..Default::default()
+            });
+        }
+        acc.record_sample(&SummarySample {
+            interval_secs: 0.1,
+            cpu_big_pct: 80.0,
+            accelerator_phase: AcceleratorPhase::PromptProcessing,
+            prompt_tokens_processed: 512,
+            tracked_proc_name: Some("llama-server".to_string()),
+            marker: Some("req_start".to_string()),
+            ..Default::default()
+        });
+        acc.record_sample(&SummarySample {
+            interval_secs: 0.2,
+            cpu_big_pct: 70.0,
+            accelerator_phase: AcceleratorPhase::TokenGeneration,
+            prompt_tokens_processed: 512,
+            tokens_decoded: 128,
+            decode_tps: Some(30.0),
+            marker: Some("req_end".to_string()),
+            ..Default::default()
+        });
+        acc.record_sample(&SummarySample {
+            interval_secs: 1.0,
+            cpu_big_pct: 5.0,
+            ..Default::default()
+        });
+
+        assert_eq!(acc.phase_records.len(), 3);
+        let intervals = acc.compute_marker_intervals();
+        assert_eq!(intervals.len(), 1);
+        let iv = &intervals[0];
+        assert_eq!(
+            (iv.start_marker.as_str(), iv.end_marker.as_str()),
+            ("req_start", "req_end")
+        );
+        assert_eq!(iv.samples_count, 2);
+        assert!((iv.duration_secs - 0.3).abs() < 1e-9);
+        assert_eq!(iv.prompt_tokens, 512);
+        assert_eq!(iv.decoded_tokens, 128, "samples before the marker stay out");
+        assert_eq!(iv.decode_tps, Some(30.0));
+        assert_eq!(
+            iv.median_cpu_big_pct, 80.0,
+            "upper median of [70, 80], as before"
+        );
+        assert_eq!(iv.tracked_proc_name.as_deref(), Some("llama-server"));
     }
 
     #[test]
