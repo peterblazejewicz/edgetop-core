@@ -7,7 +7,6 @@ authors = ["Piotr Błażejewicz (Peter Blazejewicz) <peterblazejewicz@users.nore
 license = "MIT OR Apache-2.0"
 description = "Cross-platform core library for edge hardware telemetry (streaming, summary, CLI, slots, and MCP)"
 repository = "https://github.com/peterblazejewicz/edgetop-core"
-homepage = "https://github.com/peterblazejewicz/edgetop-core"
 readme = "README.md"
 keywords = ["telemetry", "streaming", "mcp", "llm", "embedded"]
 categories = ["command-line-utilities", "embedded"]
