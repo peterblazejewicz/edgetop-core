@@ -120,7 +120,16 @@ impl SummaryAccumulator {
     pub fn record_sample(&mut self, s: &SummarySample) {
         let sample_idx = self.total_samples;
         self.total_samples += 1;
-        self.samples.push(s.clone());
+        // Phase reports read only the numbers and the tracked process name of each sample.
+        // Temperatures, thermal status and markers are kept once in the fields below, so the
+        // stored copy leaves them out: they were most of the memory a long --summary run grows by.
+        self.samples.push(SummarySample {
+            temps: Vec::new(),
+            thermal_status: None,
+            marker: None,
+            tracked_proc_name: s.tracked_proc_name.clone(),
+            ..*s
+        });
 
         if let Some(ref m) = s.marker {
             self.markers.push((m.clone(), sample_idx));
@@ -772,6 +781,26 @@ mod tests {
         assert!(report.contains("CPU Total Load (%)"));
         assert!(report.contains("Active NPU Share"));
         assert!(report.contains("MARKER PHASES & INTERVAL PROFILING"));
+    }
+
+    #[test]
+    fn test_stored_samples_leave_out_strings_kept_elsewhere() {
+        let mut acc = SummaryAccumulator::default();
+        acc.record_sample(&SummarySample {
+            temps: vec![("CPU".to_string(), 41.0), ("GPU".to_string(), 39.0)],
+            thermal_status: Some("nominal".to_string()),
+            marker: Some("decode".to_string()),
+            tracked_proc_name: Some("llama-server".to_string()),
+            cpu_big_pct: 20.0,
+            ..Default::default()
+        });
+        let kept = &acc.samples[0];
+        assert!(kept.temps.is_empty() && kept.thermal_status.is_none() && kept.marker.is_none());
+        assert_eq!(kept.tracked_proc_name.as_deref(), Some("llama-server"));
+        assert_eq!(kept.cpu_big_pct, 20.0);
+        assert_eq!(acc.temps["CPU"], vec![41.0]);
+        assert_eq!(acc.thermal_status.as_deref(), Some("nominal"));
+        assert_eq!(acc.markers, vec![("decode".to_string(), 0)]);
     }
 
     #[test]

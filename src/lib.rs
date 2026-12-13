@@ -231,7 +231,11 @@ pub trait EdgePlatform: Send + Sync {
         snapshot: &Self::Snapshot,
         include_raw_thermals: Option<bool>,
     ) -> serde_json::Value {
-        let mut val = serde_json::to_value(snapshot).unwrap_or_default();
+        // Through text, not `to_value`: a `Value` widens f32 to f64 (63.8 -> 63.79999923706055).
+        let mut val: serde_json::Value = serde_json::to_string(snapshot)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
         if include_raw_thermals == Some(false) {
             if let Some(obj) = val.as_object_mut() {
                 if let Some(pt) = obj
