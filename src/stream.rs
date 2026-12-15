@@ -216,6 +216,7 @@ pub fn run_stream<P: EdgePlatform, W: Write, F: FnMut() -> bool>(
 
     let mut first_iteration = true;
     let mut tick_index = 0usize;
+    let mut json_buf = Vec::with_capacity(8192);
 
     loop {
         if should_terminate() {
@@ -276,8 +277,10 @@ pub fn run_stream<P: EdgePlatform, W: Write, F: FnMut() -> bool>(
             accumulator.record_sample(&sample);
         }
 
-        if let Ok(json) = serde_json::to_string(&snapshot) {
-            let _ = writeln!(out, "{}", json);
+        json_buf.clear();
+        if serde_json::to_writer(&mut json_buf, &snapshot).is_ok() {
+            json_buf.push(b'\n');
+            let _ = out.write_all(&json_buf);
             let _ = out.flush();
         }
 

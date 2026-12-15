@@ -252,6 +252,18 @@ pub trait EdgePlatform: Send + Sync {
         val
     }
 
+    /// Serialized JSON string for `get_telemetry_snapshot` and `<scheme>://telemetry/snapshot`.
+    ///
+    /// Platforms can override this to serialize directly without going through `serde_json::Value`.
+    fn mcp_snapshot_json(
+        &self,
+        snapshot: &Self::Snapshot,
+        include_raw_thermals: Option<bool>,
+    ) -> String {
+        serde_json::to_string(&self.mcp_snapshot_payload(snapshot, include_raw_thermals))
+            .unwrap_or_default()
+    }
+
     /// Put the process lifecycle events of this tick into the snapshot.
     ///
     /// The stream loop knows the events only after the snapshot is collected (they come from

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Piotr Błażejewicz and contributors
 
-use std::collections::hash_map::Entry;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -9,8 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
+struct CacheState {
+    files: HashMap<String, File>,
+    scratch: Vec<u8>,
+}
+
 /// Global thread-safe sysfs file handle cache with error eviction and rebind recovery.
-static CACHE: Mutex<Option<HashMap<String, File>>> = Mutex::new(None);
+static CACHE: Mutex<Option<CacheState>> = Mutex::new(None);
 
 /// Negative lookup cache (ENOENT / EACCES) when running against default `/` root.
 static NEGATIVE_CACHE: Mutex<Option<HashMap<String, (std::io::ErrorKind, Instant)>>> =
@@ -72,6 +77,21 @@ pub fn resolve_path_with_root(root: &Path, path: &Path) -> PathBuf {
     }
 }
 
+/// Resolve a sysfs, procfs, or devfs path as a borrowed `&str` on the default `/` root,
+/// avoiding `PathBuf` and `String` allocations on live hardware ticks.
+pub fn resolve_sysfs_cow(path: &str) -> Cow<'_, str> {
+    if is_default_sysfs_root() {
+        Cow::Borrowed(path)
+    } else {
+        let root = sysfs_root();
+        Cow::Owned(
+            resolve_path_with_root(&root, Path::new(path))
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+
 /// Reset cached file handles and negative lookups.
 pub fn reset_file_cache() {
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -104,30 +124,123 @@ impl Drop for EnvGuard {
     }
 }
 
-/// Reads a sysfs or procfs file using a cached file descriptor, rewinding to offset 0 on each read.
-pub fn read_cached_file(path: &str) -> std::io::Result<String> {
-    let resolved = resolve_sysfs_path(path);
-    let resolved_str = resolved.to_string_lossy().to_string();
+/// Reads a sysfs or procfs file using a cached file descriptor and passes its raw bytes to `f`
+/// without allocating an intermediate `String` on cache hits.
+///
+/// Note: for multi-KB files requiring EOF reads (`/proc/`, `/sys/kernel/debug/`), the cache
+/// mutex is held while `f` inspects the shared scratch buffer; `f` must not re-enter `file_cache`.
+pub fn read_cached_bytes_with<T>(
+    path: &str,
+    f: impl FnOnce(&[u8]) -> T,
+) -> std::io::Result<T> {
+    let resolved = resolve_sysfs_cow(path);
+    let until_eof = needs_read_until_eof(resolved.as_ref());
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
+    let state = guard.get_or_insert_with(|| CacheState {
+        files: HashMap::new(),
+        scratch: Vec::with_capacity(24 * 1024),
+    });
 
-    match map.entry(resolved_str.clone()) {
-        Entry::Occupied(mut entry) => {
-            let file = entry.get_mut();
-            if file.seek(SeekFrom::Start(0)).is_err() {
-                entry.remove();
-                return read_fresh_and_cache(map, &resolved_str);
-            }
-            match read_string(file, needs_read_until_eof(&resolved_str)) {
-                Ok(content) => Ok(content),
-                Err(_) => {
-                    entry.remove();
-                    read_fresh_and_cache(map, &resolved_str)
-                }
+    let mut stack_buf = [0u8; 4096];
+    let stack_len = if let Some(file) = state.files.get_mut(resolved.as_ref()) {
+        match read_cached_handle(file, until_eof, &mut stack_buf, &mut state.scratch) {
+            Ok(len) => len,
+            Err(_) => {
+                state.files.remove(resolved.as_ref());
+                open_fresh_and_cache(
+                    state,
+                    resolved.as_ref(),
+                    until_eof,
+                    &mut stack_buf,
+                )?
             }
         }
-        Entry::Vacant(_) => read_fresh_and_cache(map, &resolved_str),
+    } else {
+        open_fresh_and_cache(state, resolved.as_ref(), until_eof, &mut stack_buf)?
+    };
+
+    match stack_len {
+        Some(n) => {
+            drop(guard);
+            Ok(f(&stack_buf[..n]))
+        }
+        None => Ok(f(&state.scratch)),
     }
+}
+
+/// Reads a sysfs or procfs file using a cached file descriptor, rewinding to offset 0 on each read.
+pub fn read_cached_file(path: &str) -> std::io::Result<String> {
+    read_cached_bytes_with(path, |bytes| String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn read_cached_handle(
+    file: &mut File,
+    until_eof: bool,
+    buf: &mut [u8; 4096],
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<Option<usize>> {
+    #[cfg(unix)]
+    if !until_eof {
+        use std::os::unix::fs::FileExt;
+        let n = file.read_at(buf, 0)?;
+        if n < buf.len() {
+            return Ok(Some(n));
+        }
+        scratch.clear();
+        scratch.extend_from_slice(&buf[..n]);
+        let mut offset = n as u64;
+        loop {
+            let m = file.read_at(buf, offset)?;
+            if m == 0 {
+                break;
+            }
+            scratch.extend_from_slice(&buf[..m]);
+            offset += m as u64;
+            if m < buf.len() {
+                break;
+            }
+        }
+        return Ok(None);
+    }
+
+    file.seek(SeekFrom::Start(0))?;
+    read_from_current_offset(file, until_eof, buf, scratch)
+}
+
+/// Read directly from offset 0 of a freshly opened descriptor without calling `seek` or `pread`,
+/// preserving support for unseekable kernel nodes (`nonseekable_open`, pipes/FIFOs).
+fn read_fresh_handle(
+    file: &mut File,
+    until_eof: bool,
+    buf: &mut [u8; 4096],
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<Option<usize>> {
+    read_from_current_offset(file, until_eof, buf, scratch)
+}
+
+fn read_from_current_offset(
+    file: &mut File,
+    until_eof: bool,
+    buf: &mut [u8; 4096],
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<Option<usize>> {
+    let n = file.read(buf)?;
+    if n == 0 || (n < buf.len() && !until_eof) {
+        return Ok(Some(n));
+    }
+    scratch.clear();
+    scratch.extend_from_slice(&buf[..n]);
+    loop {
+        let m = file.read(buf)?;
+        if m == 0 {
+            break;
+        }
+        scratch.extend_from_slice(&buf[..m]);
+        if m < buf.len() && !until_eof {
+            break;
+        }
+    }
+    Ok(None)
 }
 
 /// Fast single-buffer read avoiding `File::read_to_string`'s internal `statx` syscalls.
@@ -162,13 +275,21 @@ fn read_string<R: Read>(file: &mut R, until_eof: bool) -> std::io::Result<String
     Ok(String::from_utf8_lossy(&vec).into_owned())
 }
 
-/// procfs files (seq_file) must be read until EOF; see [`read_string`].
+/// procfs and debugfs seq_files must be read until EOF; see [`read_string`].
 fn needs_read_until_eof(path: &str) -> bool {
-    path.starts_with("/proc/") || path.contains("/proc/")
+    path.starts_with("/proc/")
+        || path.contains("/proc/")
+        || path.starts_with("/sys/kernel/debug/")
+        || path.contains("/sys/kernel/debug/")
 }
 
 /// Helper function to open a file fresh, read its contents, and store the descriptor in cache upon success.
-fn read_fresh_and_cache(map: &mut HashMap<String, File>, path: &str) -> std::io::Result<String> {
+fn open_fresh_and_cache(
+    state: &mut CacheState,
+    path: &str,
+    until_eof: bool,
+    stack_buf: &mut [u8; 4096],
+) -> std::io::Result<Option<usize>> {
     let use_neg_cache = is_default_sysfs_root();
     if use_neg_cache {
         if let Ok(neg_guard) = NEGATIVE_CACHE.lock() {
@@ -199,23 +320,60 @@ fn read_fresh_and_cache(map: &mut HashMap<String, File>, path: &str) -> std::io:
             return Err(e);
         }
     };
-    let content = read_string(&mut file, needs_read_until_eof(path))?;
-    map.insert(path.to_string(), file);
-    Ok(content)
+    let stack_len = read_fresh_handle(&mut file, until_eof, stack_buf, &mut state.scratch)?;
+    state.files.insert(path.to_string(), file);
+    Ok(stack_len)
 }
 
-/// Reads a sysfs file using cached descriptor and parses as u32.
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Reads a sysfs file using cached descriptor and parses as u32 without allocating a `String`.
 pub fn read_cached_u32(path: &str) -> Option<u32> {
-    read_cached_file(path)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
+    read_cached_bytes_with(path, |bytes| {
+        std::str::from_utf8(trim_ascii_bytes(bytes))
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+    })
+    .ok()
+    .flatten()
 }
 
-/// Reads a sysfs file using cached descriptor and parses as i32.
+/// Reads a sysfs file using cached descriptor and parses as i32 without allocating a `String`.
 pub fn read_cached_i32(path: &str) -> Option<i32> {
-    read_cached_file(path)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
+    read_cached_bytes_with(path, |bytes| {
+        std::str::from_utf8(trim_ascii_bytes(bytes))
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+    })
+    .ok()
+    .flatten()
+}
+
+/// Reads a sysfs file using cached descriptor and parses as u64 without allocating a `String`.
+pub fn read_cached_u64(path: &str) -> Option<u64> {
+    read_cached_bytes_with(path, |bytes| {
+        std::str::from_utf8(trim_ascii_bytes(bytes))
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+    })
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]
@@ -314,6 +472,7 @@ mod tests {
             assert!(!guard
                 .as_ref()
                 .unwrap()
+                .files
                 .contains_key(missing_path.to_str().unwrap()));
         }
 
@@ -323,8 +482,11 @@ mod tests {
             .unwrap();
         {
             let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            let map = guard.get_or_insert_with(HashMap::new);
-            map.insert(path_str.to_string(), broken_handle);
+            let state = guard.get_or_insert_with(|| CacheState {
+                files: HashMap::new(),
+                scratch: Vec::new(),
+            });
+            state.files.insert(path_str.to_string(), broken_handle);
         }
 
         let recovered =
@@ -391,5 +553,42 @@ mod tests {
         let err2 = read_cached_file(missing_str);
         assert!(err2.is_err());
         assert_eq!(err2.unwrap_err().to_string(), "cached negative lookup");
+    }
+
+    #[test]
+    fn test_read_cached_bytes_with_and_mutation() {
+        let _lock = reset_cache();
+        let test_dir = tempfile::tempdir().unwrap();
+        let file_path = test_dir.path().join("counter");
+        std::fs::write(&file_path, "123456789012\n").unwrap();
+        let path_str = file_path.to_str().unwrap();
+
+        assert_eq!(read_cached_u64(path_str), Some(123_456_789_012));
+
+        // Update file contents; cached handle read must reflect updated value
+        std::fs::write(&file_path, "987654321098\n").unwrap();
+        assert_eq!(read_cached_u64(path_str), Some(987_654_321_098));
+
+        let byte_len = read_cached_bytes_with(path_str, |b| b.len()).unwrap();
+        assert_eq!(byte_len, "987654321098\n".len());
+    }
+
+    #[test]
+    fn test_read_cached_bytes_with_proc_multichunk() {
+        let _lock = reset_cache();
+        let test_dir = tempfile::tempdir().unwrap();
+        let proc_dir = test_dir.path().join("proc");
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        let file_path = proc_dir.join("interrupts");
+        let big: String = (0..300)
+            .map(|i| format!("{:3}: 10 20 30 40 ipcc 393216 glink\n", i))
+            .collect();
+        std::fs::write(&file_path, &big).unwrap();
+        let path_str = file_path.to_str().unwrap();
+
+        let len1 = read_cached_bytes_with(path_str, |b| b.len()).unwrap();
+        assert_eq!(len1, big.len());
+        let len2 = read_cached_bytes_with(path_str, |b| b.len()).unwrap();
+        assert_eq!(len2, big.len());
     }
 }

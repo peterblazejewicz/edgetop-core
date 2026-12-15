@@ -136,10 +136,7 @@ pub fn handle_mcp_request<P: EdgePlatform>(
                     let include_raw_thermals =
                         args.get("include_raw_thermals").and_then(|v| v.as_bool());
                     let snap = platform.collect_snapshot(&TickContext::default());
-                    let text = serde_json::to_string(
-                        &platform.mcp_snapshot_payload(&snap, include_raw_thermals),
-                    )
-                    .unwrap_or_default();
+                    let text = platform.mcp_snapshot_json(&snap, include_raw_thermals);
                     Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -258,8 +255,7 @@ pub fn handle_mcp_request<P: EdgePlatform>(
             } else if uri == snap_uri {
                 let ctx = TickContext::default();
                 let snap = platform.collect_snapshot(&ctx);
-                let text = serde_json::to_string(&platform.mcp_snapshot_payload(&snap, None))
-                    .unwrap_or_default();
+                let text = platform.mcp_snapshot_json(&snap, None);
                 Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
