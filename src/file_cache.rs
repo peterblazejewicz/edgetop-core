@@ -129,10 +129,7 @@ impl Drop for EnvGuard {
 ///
 /// Note: for multi-KB files requiring EOF reads (`/proc/`, `/sys/kernel/debug/`), the cache
 /// mutex is held while `f` inspects the shared scratch buffer; `f` must not re-enter `file_cache`.
-pub fn read_cached_bytes_with<T>(
-    path: &str,
-    f: impl FnOnce(&[u8]) -> T,
-) -> std::io::Result<T> {
+pub fn read_cached_bytes_with<T>(path: &str, f: impl FnOnce(&[u8]) -> T) -> std::io::Result<T> {
     let resolved = resolve_sysfs_cow(path);
     let until_eof = needs_read_until_eof(resolved.as_ref());
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -147,12 +144,7 @@ pub fn read_cached_bytes_with<T>(
             Ok(len) => len,
             Err(_) => {
                 state.files.remove(resolved.as_ref());
-                open_fresh_and_cache(
-                    state,
-                    resolved.as_ref(),
-                    until_eof,
-                    &mut stack_buf,
-                )?
+                open_fresh_and_cache(state, resolved.as_ref(), until_eof, &mut stack_buf)?
             }
         }
     } else {
