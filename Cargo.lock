@@ -25,6 +25,7 @@ name = "edgetop-core"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

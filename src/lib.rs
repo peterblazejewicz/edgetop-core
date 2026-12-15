@@ -5,6 +5,7 @@ pub mod cli;
 pub mod file_cache;
 pub mod inference;
 pub mod mcp;
+pub mod prof;
 pub mod schema;
 pub mod stream;
 pub mod summary;

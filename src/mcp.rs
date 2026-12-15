@@ -120,9 +120,14 @@ pub fn handle_mcp_request<P: EdgePlatform>(
 
             match tool_name {
                 "get_ai_diagnostics" => {
-                    let snap = platform.collect_snapshot(&TickContext::default());
-                    let payload = platform.mcp_diagnostics_payload(&snap);
-                    let text = serde_json::to_string(&payload).unwrap_or_default();
+                    let _s = crate::prof::section("mcp.get_ai_diagnostics");
+                    let snap = crate::prof::time("collect", || {
+                        platform.collect_snapshot(&TickContext::default())
+                    });
+                    let text = crate::prof::time("serialize", || {
+                        let payload = platform.mcp_diagnostics_payload(&snap);
+                        serde_json::to_string(&payload).unwrap_or_default()
+                    });
                     Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -135,8 +140,13 @@ pub fn handle_mcp_request<P: EdgePlatform>(
                 "get_telemetry_snapshot" => {
                     let include_raw_thermals =
                         args.get("include_raw_thermals").and_then(|v| v.as_bool());
-                    let snap = platform.collect_snapshot(&TickContext::default());
-                    let text = platform.mcp_snapshot_json(&snap, include_raw_thermals);
+                    let _s = crate::prof::section("mcp.get_telemetry_snapshot");
+                    let snap = crate::prof::time("collect", || {
+                        platform.collect_snapshot(&TickContext::default())
+                    });
+                    let text = crate::prof::time("serialize", || {
+                        platform.mcp_snapshot_json(&snap, include_raw_thermals)
+                    });
                     Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -311,9 +321,11 @@ pub fn run_mcp_stdio<P: EdgePlatform>(platform: &mut P, mark_file: Option<&str>)
         if trimmed.is_empty() {
             continue;
         }
-        match serde_json::from_str::<Value>(trimmed) {
+        let request_section = crate::prof::section("mcp.request");
+        match crate::prof::time("parse", || serde_json::from_str::<Value>(trimmed)) {
             Ok(req) => {
                 if let Some(resp) = handle_mcp_request(platform, &req, mark_file) {
+                    let _s = crate::prof::section("write");
                     if let Ok(serialized) = serde_json::to_string(&resp) {
                         let _ = writeln!(stdout, "{}", serialized);
                         let _ = stdout.flush();
@@ -335,7 +347,10 @@ pub fn run_mcp_stdio<P: EdgePlatform>(platform: &mut P, mark_file: Option<&str>)
                 }
             }
         }
+        drop(request_section);
+        crate::prof::tick();
     }
+    crate::prof::flush();
 }
 
 /// Most SSE streams served at once by [`run_mcp_http_server`]; one more gets `503`.
@@ -511,7 +526,11 @@ pub fn handle_http_connection<P: EdgePlatform>(
     if req.is_sse() {
         serve_sse(stream, &platform, stream_interval_ms)
     } else {
-        respond(stream, req, &platform, mark_file)
+        let result = crate::prof::time("mcp.http_request", || {
+            respond(stream, req, &platform, mark_file)
+        });
+        crate::prof::tick();
+        result
     }
 }
 

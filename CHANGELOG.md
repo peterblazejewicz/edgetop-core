@@ -3,6 +3,17 @@
 Numbers come from the consumers' board logs: ventop-ai on two Arduino Ventuno Q boards
 (`ventop-ai/docs/experiments/2026-12-13-*.md`). edgetop-core has no measurements of its own.
 
+## [Unreleased]
+
+### Added
+- **`prof`: optional per-section CPU-time profiling.** `prof::section("name")` / `prof::time`
+  measure thread CPU time (`CLOCK_THREAD_CPUTIME_ID`) and wall time per nested section path when
+  `EDGETOP_PROF=1` (stderr) or `EDGETOP_PROF=<file>`; one JSON line per `EDGETOP_PROF_EVERY` ticks
+  (default 10) and at exit. Off, a section is one relaxed atomic load; on targets other than
+  Linux it is always off. The stream loop (`tick`, `collect`, `events`, `summary`, `emit`) and
+  the MCP servers (`mcp.request`, `mcp.get_ai_diagnostics`, `mcp.get_telemetry_snapshot`,
+  `collect`, `serialize`, `parse`, `write`) are instrumented.
+
 ## [0.3.0] - 2026-12-13
 
 ### Changed (breaking)
