@@ -7,12 +7,65 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long the MCP servers reuse the last snapshot for the next `get_ai_diagnostics`,
+/// `get_telemetry_snapshot` or snapshot/diagnostics resource request, instead of collecting a
+/// new one. An agent often asks for the diagnostics and the full snapshot back to back; each
+/// collect costs a full tick. The age counts from the start of the collect, so the values of a
+/// reused snapshot are at most this old. `Duration::ZERO` turns reuse off.
+pub const MCP_SNAPSHOT_REUSE: Duration = Duration::from_millis(250);
+
+/// The last snapshot collected for an MCP request and when its collect started.
+struct SnapshotCache<S> {
+    max_age: Duration,
+    last: Option<(Instant, S)>,
+}
+
+impl<S> SnapshotCache<S> {
+    fn new(max_age: Duration) -> Self {
+        Self {
+            max_age,
+            last: None,
+        }
+    }
+
+    /// The cached snapshot if it is younger than `max_age`, else a new one from `platform`.
+    fn get_or_collect<P: EdgePlatform<Snapshot = S>>(&mut self, platform: &mut P) -> &S {
+        let fresh = matches!(&self.last, Some((at, _)) if at.elapsed() < self.max_age);
+        if !fresh {
+            let at = Instant::now();
+            let snap = crate::prof::time("collect", || {
+                platform.collect_snapshot(&TickContext::default())
+            });
+            self.last = Some((at, snap));
+        }
+        let (_, snap) = self.last.as_ref().expect("set above");
+        snap
+    }
+}
 
 /// Handle a single MCP JSON-RPC 2.0 request and return an optional JSON-RPC response.
 /// Notifications (requests without an `id`) return `None`.
+///
+/// Every snapshot tool or resource request collects a new snapshot; the stdio and HTTP servers
+/// reuse one for [`MCP_SNAPSHOT_REUSE`].
 pub fn handle_mcp_request<P: EdgePlatform>(
     platform: &mut P,
+    req: &Value,
+    mark_file: Option<&str>,
+) -> Option<Value> {
+    handle_request(
+        platform,
+        &mut SnapshotCache::new(Duration::ZERO),
+        req,
+        mark_file,
+    )
+}
+
+fn handle_request<P: EdgePlatform>(
+    platform: &mut P,
+    cache: &mut SnapshotCache<P::Snapshot>,
     req: &Value,
     mark_file: Option<&str>,
 ) -> Option<Value> {
@@ -121,11 +174,9 @@ pub fn handle_mcp_request<P: EdgePlatform>(
             match tool_name {
                 "get_ai_diagnostics" => {
                     let _s = crate::prof::section("mcp.get_ai_diagnostics");
-                    let snap = crate::prof::time("collect", || {
-                        platform.collect_snapshot(&TickContext::default())
-                    });
+                    let snap = cache.get_or_collect(platform);
                     let text = crate::prof::time("serialize", || {
-                        let payload = platform.mcp_diagnostics_payload(&snap);
+                        let payload = platform.mcp_diagnostics_payload(snap);
                         serde_json::to_string(&payload).unwrap_or_default()
                     });
                     Some(json!({
@@ -141,11 +192,9 @@ pub fn handle_mcp_request<P: EdgePlatform>(
                     let include_raw_thermals =
                         args.get("include_raw_thermals").and_then(|v| v.as_bool());
                     let _s = crate::prof::section("mcp.get_telemetry_snapshot");
-                    let snap = crate::prof::time("collect", || {
-                        platform.collect_snapshot(&TickContext::default())
-                    });
+                    let snap = cache.get_or_collect(platform);
                     let text = crate::prof::time("serialize", || {
-                        platform.mcp_snapshot_json(&snap, include_raw_thermals)
+                        platform.mcp_snapshot_json(snap, include_raw_thermals)
                     });
                     Some(json!({
                         "jsonrpc": "2.0",
@@ -247,9 +296,8 @@ pub fn handle_mcp_request<P: EdgePlatform>(
             let schema_uri = format!("{}://telemetry/schema", meta.mcp_scheme);
 
             if uri == diag_uri {
-                let ctx = TickContext::default();
-                let snap = platform.collect_snapshot(&ctx);
-                let diag = platform.extract_diagnostics(&snap);
+                let snap = cache.get_or_collect(platform);
+                let diag = platform.extract_diagnostics(snap);
                 let text = serde_json::to_string(&diag).unwrap_or_default();
                 Some(json!({
                     "jsonrpc": "2.0",
@@ -263,9 +311,8 @@ pub fn handle_mcp_request<P: EdgePlatform>(
                     }
                 }))
             } else if uri == snap_uri {
-                let ctx = TickContext::default();
-                let snap = platform.collect_snapshot(&ctx);
-                let text = platform.mcp_snapshot_json(&snap, None);
+                let snap = cache.get_or_collect(platform);
+                let text = platform.mcp_snapshot_json(snap, None);
                 Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -312,9 +359,12 @@ pub fn handle_mcp_request<P: EdgePlatform>(
 }
 
 /// Run headless MCP server over stdio (newline-delimited JSON-RPC 2.0).
+///
+/// A snapshot is reused for requests within [`MCP_SNAPSHOT_REUSE`] of its collect.
 pub fn run_mcp_stdio<P: EdgePlatform>(platform: &mut P, mark_file: Option<&str>) {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
+    let mut cache = SnapshotCache::new(MCP_SNAPSHOT_REUSE);
 
     for line in stdin.lock().lines().map_while(Result::ok) {
         let trimmed = line.trim();
@@ -324,7 +374,7 @@ pub fn run_mcp_stdio<P: EdgePlatform>(platform: &mut P, mark_file: Option<&str>)
         let request_section = crate::prof::section("mcp.request");
         match crate::prof::time("parse", || serde_json::from_str::<Value>(trimmed)) {
             Ok(req) => {
-                if let Some(resp) = handle_mcp_request(platform, &req, mark_file) {
+                if let Some(resp) = handle_request(platform, &mut cache, &req, mark_file) {
                     let _s = crate::prof::section("write");
                     if let Ok(serialized) = serde_json::to_string(&resp) {
                         let _ = writeln!(stdout, "{}", serialized);
@@ -404,17 +454,33 @@ fn read_http_request(stream: &TcpStream) -> std::io::Result<Option<HttpRequest>>
     }))
 }
 
-fn lock_platform<'a, 'p, P>(
-    platform: &'a Mutex<&'p mut P>,
-) -> std::sync::MutexGuard<'a, &'p mut P> {
-    platform.lock().unwrap_or_else(|e| e.into_inner())
+/// The platform, shared by the HTTP connections and SSE streams, and the snapshot cache of the
+/// JSON-RPC requests. SSE frames and `/health` always collect a new snapshot.
+struct Shared<'p, P: EdgePlatform> {
+    platform: &'p mut P,
+    cache: SnapshotCache<P::Snapshot>,
+}
+
+impl<'p, P: EdgePlatform> Shared<'p, P> {
+    fn new(platform: &'p mut P) -> Mutex<Self> {
+        Mutex::new(Self {
+            platform,
+            cache: SnapshotCache::new(MCP_SNAPSHOT_REUSE),
+        })
+    }
+}
+
+fn lock_platform<'a, 'p, P: EdgePlatform>(
+    shared: &'a Mutex<Shared<'p, P>>,
+) -> std::sync::MutexGuard<'a, Shared<'p, P>> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Send `/sse` telemetry frames until the client goes away. The platform is locked only while
 /// a snapshot is collected, so other requests are answered between frames.
 fn serve_sse<P: EdgePlatform>(
     mut stream: TcpStream,
-    platform: &Mutex<&mut P>,
+    platform: &Mutex<Shared<'_, P>>,
     stream_interval_ms: u64,
 ) -> std::io::Result<()> {
     let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
@@ -425,7 +491,7 @@ fn serve_sse<P: EdgePlatform>(
     loop {
         let snap = {
             let mut p = lock_platform(platform);
-            p.collect_snapshot(&TickContext::default())
+            p.platform.collect_snapshot(&TickContext::default())
         };
         let event_payload = json!({
             "jsonrpc": "2.0",
@@ -446,7 +512,7 @@ fn serve_sse<P: EdgePlatform>(
 fn respond<P: EdgePlatform>(
     mut stream: TcpStream,
     mut req: HttpRequest,
-    platform: &Mutex<&mut P>,
+    platform: &Mutex<Shared<'_, P>>,
     mark_file: Option<&str>,
 ) -> std::io::Result<()> {
     let (method, path) = (req.method.as_str(), req.path.as_str());
@@ -460,11 +526,11 @@ fn respond<P: EdgePlatform>(
     if method == "GET" && (path == "/health" || path == "/status") {
         let body = {
             let mut p = lock_platform(platform);
-            let snap = p.collect_snapshot(&TickContext::default());
-            let diag = p.extract_diagnostics(&snap);
+            let snap = p.platform.collect_snapshot(&TickContext::default());
+            let diag = p.platform.extract_diagnostics(&snap);
             serde_json::to_string(&json!({
                 "status": "ok",
-                "version": p.metadata().version,
+                "version": p.platform.metadata().version,
                 "ai_diagnostics": diag
             }))
             .unwrap_or_default()
@@ -484,8 +550,9 @@ fn respond<P: EdgePlatform>(
         let body_str = String::from_utf8_lossy(&body_buf);
         let resp_val = match serde_json::from_str::<Value>(&body_str) {
             Ok(rpc) => {
-                let mut p = lock_platform(platform);
-                handle_mcp_request(&mut **p, &rpc, mark_file)
+                let mut guard = lock_platform(platform);
+                let p = &mut *guard;
+                handle_request(&mut *p.platform, &mut p.cache, &rpc, mark_file)
                     .unwrap_or_else(|| json!({"jsonrpc": "2.0", "status": "accepted"}))
             }
             Err(e) => json!({
@@ -512,7 +579,8 @@ fn respond<P: EdgePlatform>(
 /// Handle a single incoming HTTP connection for MCP JSON-RPC, status, or SSE stream.
 ///
 /// An SSE request is served on the calling thread until the client goes away; use
-/// [`run_mcp_http_server`] to serve other clients at the same time.
+/// [`run_mcp_http_server`] to serve other clients at the same time. Each call collects its own
+/// snapshot; [`run_mcp_http_server`] reuses one across requests for [`MCP_SNAPSHOT_REUSE`].
 pub fn handle_http_connection<P: EdgePlatform>(
     stream: TcpStream,
     platform: &mut P,
@@ -522,7 +590,7 @@ pub fn handle_http_connection<P: EdgePlatform>(
     let Some(req) = read_http_request(&stream)? else {
         return Ok(());
     };
-    let platform = Mutex::new(platform);
+    let platform = Shared::new(platform);
     if req.is_sse() {
         serve_sse(stream, &platform, stream_interval_ms)
     } else {
@@ -537,7 +605,8 @@ pub fn handle_http_connection<P: EdgePlatform>(
 /// Run headless MCP network server (HTTP JSON-RPC 2.0 + Server-Sent Events `/sse` streaming).
 ///
 /// Each SSE stream runs on its own thread (at most [`MAX_SSE_STREAMS`]; one more gets `503`
-/// with `Retry-After`), so a connected stream does not block POST or health requests.
+/// with `Retry-After`), so a connected stream does not block POST or health requests. JSON-RPC
+/// requests within [`MCP_SNAPSHOT_REUSE`] of a collect reuse its snapshot.
 pub fn run_mcp_http_server<P: EdgePlatform>(
     platform: &mut P,
     bind_addr: &str,
@@ -560,7 +629,7 @@ fn serve_listener<P: EdgePlatform>(
     stream_interval_ms: u64,
     mark_file: Option<&str>,
 ) {
-    let platform = Mutex::new(platform);
+    let platform = Shared::new(platform);
     let sse_streams = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for stream in listener.incoming().flatten() {
@@ -606,6 +675,7 @@ mod tests {
 
     struct MockPlatform {
         meta: PlatformMetadata,
+        collects: usize,
     }
 
     impl EdgePlatform for MockPlatform {
@@ -616,6 +686,7 @@ mod tests {
         }
 
         fn collect_snapshot(&mut self, _ctx: &TickContext) -> Self::Snapshot {
+            self.collects += 1;
             MockSnapshot {
                 timestamp: 12345678,
                 cpu_pct: 25.0,
@@ -670,7 +741,92 @@ mod tests {
                 default_mark_file: "/tmp/mock.mark",
                 accelerator_name: "Mock NPU",
             },
+            collects: 0,
         }
+    }
+
+    fn tool_call(id: u64, name: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": {} }
+        })
+    }
+
+    #[test]
+    fn test_snapshot_reused_within_window() {
+        let mut platform = make_test_platform();
+        let mut cache = SnapshotCache::new(Duration::from_secs(60));
+        let diag = handle_request(
+            &mut platform,
+            &mut cache,
+            &tool_call(1, "get_ai_diagnostics"),
+            None,
+        )
+        .unwrap();
+        let snap = handle_request(
+            &mut platform,
+            &mut cache,
+            &tool_call(2, "get_telemetry_snapshot"),
+            None,
+        )
+        .unwrap();
+        let read = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": "testtop://diagnostics/live" }
+        });
+        let res = handle_request(&mut platform, &mut cache, &read, None).unwrap();
+        assert_eq!(platform.collects, 1, "one collect for all three requests");
+
+        // The reused snapshot gives the same response as a new collect.
+        let fresh = |platform: &mut MockPlatform, req: &Value| {
+            handle_mcp_request(platform, req, None).unwrap()
+        };
+        // The default diagnostics payload stamps the time of the request.
+        let without_time = |resp: &Value| {
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            let mut v: Value = serde_json::from_str(text).unwrap();
+            v.as_object_mut().unwrap().remove("timestamp_unix_ms");
+            v
+        };
+        assert_eq!(
+            without_time(&diag),
+            without_time(&fresh(&mut platform, &tool_call(1, "get_ai_diagnostics")))
+        );
+        assert_eq!(
+            snap,
+            fresh(&mut platform, &tool_call(2, "get_telemetry_snapshot"))
+        );
+        assert_eq!(res, fresh(&mut platform, &read));
+        assert_eq!(platform.collects, 4, "handle_mcp_request always collects");
+    }
+
+    #[test]
+    fn test_snapshot_reuse_expires_and_zero_disables() {
+        let mut platform = make_test_platform();
+        let mut cache = SnapshotCache::new(Duration::from_millis(20));
+        let call = |platform: &mut MockPlatform, cache: &mut SnapshotCache<MockSnapshot>| {
+            handle_request(platform, cache, &tool_call(1, "get_ai_diagnostics"), None).unwrap()
+        };
+        call(&mut platform, &mut cache);
+        call(&mut platform, &mut cache);
+        assert_eq!(platform.collects, 1);
+        std::thread::sleep(Duration::from_millis(40));
+        call(&mut platform, &mut cache);
+        assert_eq!(platform.collects, 2, "an old snapshot is collected again");
+
+        let mut off = SnapshotCache::new(Duration::ZERO);
+        call(&mut platform, &mut off);
+        call(&mut platform, &mut off);
+        assert_eq!(platform.collects, 4, "Duration::ZERO collects every time");
+
+        // Requests without a snapshot do not collect.
+        let ping = json!({"jsonrpc": "2.0", "id": 9, "method": "ping"});
+        handle_request(&mut platform, &mut cache, &ping, None).unwrap();
+        assert_eq!(platform.collects, 4);
     }
 
     #[test]

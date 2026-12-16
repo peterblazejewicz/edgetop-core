@@ -14,6 +14,14 @@ Numbers come from the consumers' board logs: ventop-ai on two Arduino Ventuno Q 
   the MCP servers (`mcp.request`, `mcp.get_ai_diagnostics`, `mcp.get_telemetry_snapshot`,
   `collect`, `serialize`, `parse`, `write`) are instrumented.
 
+### Changed
+- **MCP servers reuse a snapshot younger than `MCP_SNAPSHOT_REUSE` (250 ms).** The stdio server
+  and the HTTP JSON-RPC requests of `run_mcp_http_server` answer `get_ai_diagnostics`,
+  `get_telemetry_snapshot` and the diagnostics/snapshot resources from the last snapshot when its
+  collect started less than 250 ms ago, so an agent that asks for the diagnostics and then the
+  full snapshot pays for one collect, not two. Values can be up to 250 ms older; responses are
+  otherwise unchanged. `handle_mcp_request`, `/health` and SSE frames collect every time.
+
 ## [0.3.0] - 2026-12-13
 
 ### Changed (breaking)
