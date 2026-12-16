@@ -365,6 +365,8 @@ pub fn run_mcp_stdio<P: EdgePlatform>(platform: &mut P, mark_file: Option<&str>)
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut cache = SnapshotCache::new(MCP_SNAPSHOT_REUSE);
+    // One response line, kept across requests: the snapshot response is about 5.5 kB.
+    let mut out = Vec::new();
 
     for line in stdin.lock().lines().map_while(Result::ok) {
         let trimmed = line.trim();
@@ -376,10 +378,7 @@ pub fn run_mcp_stdio<P: EdgePlatform>(platform: &mut P, mark_file: Option<&str>)
             Ok(req) => {
                 if let Some(resp) = handle_request(platform, &mut cache, &req, mark_file) {
                     let _s = crate::prof::section("write");
-                    if let Ok(serialized) = serde_json::to_string(&resp) {
-                        let _ = writeln!(stdout, "{}", serialized);
-                        let _ = stdout.flush();
-                    }
+                    write_line(&mut stdout, &mut out, &resp);
                 }
             }
             Err(e) => {
@@ -391,16 +390,27 @@ pub fn run_mcp_stdio<P: EdgePlatform>(platform: &mut P, mark_file: Option<&str>)
                         "message": format!("Parse error: {}", e)
                     }
                 });
-                if let Ok(serialized) = serde_json::to_string(&err_resp) {
-                    let _ = writeln!(stdout, "{}", serialized);
-                    let _ = stdout.flush();
-                }
+                write_line(&mut stdout, &mut out, &err_resp);
             }
         }
         drop(request_section);
         crate::prof::tick();
     }
     crate::prof::flush();
+}
+
+/// Write `resp` and a newline to `w` with one `write_all`, serialized into `buf`.
+///
+/// Serializing into a buffer kept across requests saves growing a new `String` for each
+/// response, and stdout's line buffer (1 KiB) passes a line that ends in `\n` on in one `write`;
+/// `writeln!` of a longer line wrote the line and the newline separately.
+fn write_line(w: &mut impl Write, buf: &mut Vec<u8>, resp: &Value) {
+    buf.clear();
+    if serde_json::to_writer(&mut *buf, resp).is_ok() {
+        buf.push(b'\n');
+        let _ = w.write_all(buf);
+        let _ = w.flush();
+    }
 }
 
 /// Most SSE streams served at once by [`run_mcp_http_server`]; one more gets `503`.
@@ -752,6 +762,29 @@ mod tests {
             "method": "tools/call",
             "params": { "name": name, "arguments": {} }
         })
+    }
+
+    #[test]
+    fn test_write_line_bytes_match_to_string() {
+        let text = "{\"a\":\"q\\\"b\\\\\",\"c\":[1.5,-2e-7],\"u\":\"\u{e9}\u{1F600}\",\"ctl\":\"\u{1}\n\t\u{7f}\"}";
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": {
+                "content": [{ "type": "text", "text": text }],
+                "isError": false
+            }
+        });
+        let mut out = Vec::new();
+        let mut buf = b"left over from a longer response".to_vec();
+        write_line(&mut out, &mut buf, &resp);
+        write_line(&mut out, &mut buf, &json!({"id": null}));
+        let expected = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&resp).unwrap(),
+            serde_json::to_string(&json!({"id": null})).unwrap()
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
     }
 
     #[test]

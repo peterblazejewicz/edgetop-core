@@ -21,6 +21,10 @@ Numbers come from the consumers' board logs: ventop-ai on two Arduino Ventuno Q 
   collect started less than 250 ms ago, so an agent that asks for the diagnostics and then the
   full snapshot pays for one collect, not two. Values can be up to 250 ms older; responses are
   otherwise unchanged. `handle_mcp_request`, `/health` and SSE frames collect every time.
+- **MCP stdio writes each response with one `write`.** The response is serialized into a buffer
+  kept across requests, newline included, instead of a new `String` per response and `writeln!`,
+  which wrote a line longer than stdout's 1 KiB buffer (the 5.5 kB snapshot) and its newline in
+  two `write` calls. Output bytes are unchanged.
 
 ## [0.3.0] - 2026-12-13
 
