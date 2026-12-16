@@ -5,7 +5,20 @@ Numbers come from the consumers' board logs: ventop-ai on two Arduino Ventuno Q 
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-16
+
+No breaking change: `cargo semver-checks` 0.52.0 against 0.3.0 passes as a patch release
+(235 checks). Everything public below is new; nothing was removed or changed in signature.
+
 ### Added
+- **`file_cache` reads without allocating.** `read_cached_bytes_with(path, f)` passes the raw
+  bytes of a cached file to `f`; `read_cached_u64` joins `read_cached_u32`/`read_cached_i32`;
+  `resolve_sysfs_cow` resolves a path without a `PathBuf` on the default root. sysfs attributes
+  are read with `pread64` at offset 0 (no `lseek`), procfs and debugfs files with `seek` +
+  `read` until EOF into a reused scratch buffer.
+- **`EdgePlatform::mcp_snapshot_json`** (default method: `mcp_snapshot_payload` to JSON text).
+  The MCP servers call it for `get_telemetry_snapshot` and the snapshot resource, so a platform
+  can serialize its snapshot directly instead of through `serde_json::Value`.
 - **`prof`: optional per-section CPU-time profiling.** `prof::section("name")` / `prof::time`
   measure thread CPU time (`CLOCK_THREAD_CPUTIME_ID`) and wall time per nested section path when
   `EDGETOP_PROF=1` (stderr) or `EDGETOP_PROF=<file>`; one JSON line per `EDGETOP_PROF_EVERY` ticks
@@ -13,8 +26,17 @@ Numbers come from the consumers' board logs: ventop-ai on two Arduino Ventuno Q 
   Linux it is always off. The stream loop (`tick`, `collect`, `events`, `summary`, `emit`) and
   the MCP servers (`mcp.request`, `mcp.get_ai_diagnostics`, `mcp.get_telemetry_snapshot`,
   `collect`, `serialize`, `parse`, `write`) are instrumented.
+- **`file_cache` limits** (`MAX_CACHED_FILES`, `MAX_NEGATIVE_ENTRIES`). At most 768 open
+  handles: each entry has a last-use stamp, and opening a new file at the cap closes the least
+  recently used one, which is opened again on its next read. Negative lookups (5 s) are purged
+  on each insert and capped at 1024. The shared scratch buffer goes back to 64 KiB after a read
+  that grew it above 1 MiB. 0.3.0 kept every handle until a read on it failed: ventop-ai keeps
+  about 88 open in `--stream` and about 475 in its TUI, against a usual soft limit of 1024.
 
 ### Changed
+- **The stream loop serializes each line into a buffer kept across ticks** and writes it, newline
+  included, with one `write_all`, instead of a new `String` per tick and `writeln!`. Output bytes
+  are unchanged.
 - **MCP servers reuse a snapshot younger than `MCP_SNAPSHOT_REUSE` (250 ms).** The stdio server
   and the HTTP JSON-RPC requests of `run_mcp_http_server` answer `get_ai_diagnostics`,
   `get_telemetry_snapshot` and the diagnostics/snapshot resources from the last snapshot when its
