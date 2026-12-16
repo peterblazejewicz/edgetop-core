@@ -48,6 +48,10 @@ No breaking change: `cargo semver-checks` 0.52.0 against 0.3.0 passes as a patch
   which wrote a line longer than stdout's 1 KiB buffer (the 5.5 kB snapshot) and its newline in
   two `write` calls. Output bytes are unchanged.
 
+### Fixed
+- **`cargo doc` builds without warnings.** The `ThermalDisplayModel::oneshot_cpu_str` doc comment wrote
+  `<status>` as text, which rustdoc read as an unclosed HTML tag; it is now code. Docs only.
+
 ## [0.3.0] - 2026-12-13
 
 ### Changed (breaking)
