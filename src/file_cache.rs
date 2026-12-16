@@ -1,25 +1,128 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Piotr Błażejewicz and contributors
 
+//! Cached sysfs/procfs reads.
+//!
+//! [`read_cached_bytes_with`] and the `read_cached_*` helpers keep each file they read open and
+//! read it again from offset 0 on the next call (`pread64` for sysfs attributes, `seek` + `read`
+//! for procfs/debugfs files, which are read until EOF). A handle is dropped and the file opened
+//! again when a read on it fails.
+//!
+//! Limits, so a long-running process cannot run out of file descriptors or keep memory it no
+//! longer needs:
+//!
+//! - **Open handles:** at most [`MAX_CACHED_FILES`] (768). Each entry records when it was last
+//!   used; opening a new file at the cap closes the least recently used one (an O(n) scan, only
+//!   at the cap). An evicted file is opened again on its next read and returns its current value.
+//!   768 leaves room under the usual soft limit of 1024 descriptors: ventop-ai keeps about 88 open
+//!   in `--stream` and about 475 in the TUI on an Arduino Ventuno Q.
+//! - **Negative lookups:** on the default `/` root, a path that failed to open with `NotFound` or
+//!   `PermissionDenied` is not tried again for 5 s. Each insert first removes entries older than
+//!   5 s; at most [`MAX_NEGATIVE_ENTRIES`] (1024) are kept, the oldest is dropped beyond that.
+//! - **Scratch buffer:** files longer than 4 KiB are read into a shared buffer. When a large file
+//!   has grown it above 1 MiB, it is shrunk back to 64 KiB after the read.
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Most file handles the cache keeps open at once; see the [module docs](self).
+pub const MAX_CACHED_FILES: usize = 768;
+
+/// Most negative lookups (failed opens) the cache remembers at once; see the [module docs](self).
+pub const MAX_NEGATIVE_ENTRIES: usize = 1024;
+
+/// How long a failed open is remembered before the path is tried again.
+const NEGATIVE_TTL: Duration = Duration::from_secs(5);
+
+/// The scratch buffer is shrunk after a read that left its capacity above this...
+const SCRATCH_SHRINK_ABOVE: usize = 1024 * 1024;
+/// ...to this capacity.
+const SCRATCH_SHRINK_TO: usize = 64 * 1024;
+
+struct CachedFile {
+    file: File,
+    /// Value of [`CacheState::clock`] at the last read through this handle.
+    last_use: u64,
+}
 
 struct CacheState {
-    files: HashMap<String, File>,
+    files: HashMap<String, CachedFile>,
     scratch: Vec<u8>,
+    /// Counts reads; gives each entry its last-use stamp.
+    clock: u64,
+    /// Cap on `files`; [`MAX_CACHED_FILES`] except in tests.
+    max_files: usize,
+}
+
+impl CacheState {
+    fn new() -> Self {
+        Self {
+            files: HashMap::new(),
+            scratch: Vec::with_capacity(24 * 1024),
+            clock: 0,
+            max_files: MAX_CACHED_FILES,
+        }
+    }
+
+    /// Store an open handle; at the cap, close the least recently used handle first.
+    fn insert(&mut self, path: &str, file: File) {
+        if !self.files.contains_key(path) && self.files.len() >= self.max_files.max(1) {
+            let lru = self
+                .files
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_use)
+                .map(|(key, _)| key.clone());
+            if let Some(key) = lru {
+                self.files.remove(&key);
+            }
+        }
+        let last_use = self.clock;
+        self.files
+            .insert(path.to_string(), CachedFile { file, last_use });
+    }
+
+    fn shrink_scratch(&mut self) {
+        if self.scratch.capacity() > SCRATCH_SHRINK_ABOVE {
+            self.scratch.clear();
+            self.scratch.shrink_to(SCRATCH_SHRINK_TO);
+        }
+    }
+}
+
+type NegativeMap = HashMap<String, (std::io::ErrorKind, Instant)>;
+
+/// Remember a failed open: drop entries older than [`NEGATIVE_TTL`], and the oldest entry when
+/// `cap` entries remain, then insert.
+fn insert_negative(
+    map: &mut NegativeMap,
+    path: &str,
+    kind: std::io::ErrorKind,
+    now: Instant,
+    cap: usize,
+) {
+    map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < NEGATIVE_TTL);
+    if !map.contains_key(path) && map.len() >= cap.max(1) {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, (_, ts))| *ts)
+            .map(|(key, _)| key.clone());
+        if let Some(key) = oldest {
+            map.remove(&key);
+        }
+    }
+    map.insert(path.to_string(), (kind, now));
 }
 
 /// Global thread-safe sysfs file handle cache with error eviction and rebind recovery.
 static CACHE: Mutex<Option<CacheState>> = Mutex::new(None);
 
 /// Negative lookup cache (ENOENT / EACCES) when running against default `/` root.
-static NEGATIVE_CACHE: Mutex<Option<HashMap<String, (std::io::ErrorKind, Instant)>>> =
-    Mutex::new(None);
+static NEGATIVE_CACHE: Mutex<Option<NegativeMap>> = Mutex::new(None);
 
 /// Returns true when running against the real system root (neither `EDGETOP_SYSFS_ROOT` nor `VENTOP_SYSFS_ROOT` is set).
 pub fn is_default_sysfs_root() -> bool {
@@ -133,14 +236,19 @@ pub fn read_cached_bytes_with<T>(path: &str, f: impl FnOnce(&[u8]) -> T) -> std:
     let resolved = resolve_sysfs_cow(path);
     let until_eof = needs_read_until_eof(resolved.as_ref());
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = guard.get_or_insert_with(|| CacheState {
-        files: HashMap::new(),
-        scratch: Vec::with_capacity(24 * 1024),
-    });
+    let state = guard.get_or_insert_with(CacheState::new);
+    state.clock += 1;
+    let clock = state.clock;
 
     let mut stack_buf = [0u8; 4096];
-    let stack_len = if let Some(file) = state.files.get_mut(resolved.as_ref()) {
-        match read_cached_handle(file, until_eof, &mut stack_buf, &mut state.scratch) {
+    let stack_len = if let Some(entry) = state.files.get_mut(resolved.as_ref()) {
+        entry.last_use = clock;
+        match read_cached_handle(
+            &mut entry.file,
+            until_eof,
+            &mut stack_buf,
+            &mut state.scratch,
+        ) {
             Ok(len) => len,
             Err(_) => {
                 state.files.remove(resolved.as_ref());
@@ -156,7 +264,11 @@ pub fn read_cached_bytes_with<T>(path: &str, f: impl FnOnce(&[u8]) -> T) -> std:
             drop(guard);
             Ok(f(&stack_buf[..n]))
         }
-        None => Ok(f(&state.scratch)),
+        None => {
+            let out = f(&state.scratch);
+            state.shrink_scratch();
+            Ok(out)
+        }
     }
 }
 
@@ -287,7 +399,7 @@ fn open_fresh_and_cache(
         if let Ok(neg_guard) = NEGATIVE_CACHE.lock() {
             if let Some(ref neg_map) = *neg_guard {
                 if let Some(&(kind, ts)) = neg_map.get(path) {
-                    if ts.elapsed().as_millis() < 5000 {
+                    if ts.elapsed() < NEGATIVE_TTL {
                         return Err(std::io::Error::new(kind, "cached negative lookup"));
                     }
                 }
@@ -306,14 +418,20 @@ fn open_fresh_and_cache(
             {
                 if let Ok(mut neg_guard) = NEGATIVE_CACHE.lock() {
                     let neg_map = neg_guard.get_or_insert_with(HashMap::new);
-                    neg_map.insert(path.to_string(), (e.kind(), Instant::now()));
+                    insert_negative(
+                        neg_map,
+                        path,
+                        e.kind(),
+                        Instant::now(),
+                        MAX_NEGATIVE_ENTRIES,
+                    );
                 }
             }
             return Err(e);
         }
     };
     let stack_len = read_fresh_handle(&mut file, until_eof, stack_buf, &mut state.scratch)?;
-    state.files.insert(path.to_string(), file);
+    state.insert(path, file);
     Ok(stack_len)
 }
 
@@ -474,11 +592,8 @@ mod tests {
             .unwrap();
         {
             let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            let state = guard.get_or_insert_with(|| CacheState {
-                files: HashMap::new(),
-                scratch: Vec::new(),
-            });
-            state.files.insert(path_str.to_string(), broken_handle);
+            let state = guard.get_or_insert_with(CacheState::new);
+            state.insert(path_str, broken_handle);
         }
 
         let recovered =
@@ -582,5 +697,174 @@ mod tests {
         assert_eq!(len1, big.len());
         let len2 = read_cached_bytes_with(path_str, |b| b.len()).unwrap();
         assert_eq!(len2, big.len());
+    }
+
+    fn cached_keys() -> Vec<String> {
+        let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keys: Vec<String> = guard
+            .as_ref()
+            .map(|state| state.files.keys().cloned().collect())
+            .unwrap_or_default();
+        keys.sort();
+        keys
+    }
+
+    fn set_max_files(max: usize) {
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get_or_insert_with(CacheState::new).max_files = max;
+    }
+
+    fn write_nodes(dir: &Path, names: &[&str]) -> Vec<String> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let path = dir.join(name);
+                std::fs::write(&path, format!("{}\n", i + 1)).unwrap();
+                path.to_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_open_handles_capped_at_max_cached_files() {
+        let _lock = reset_cache();
+        let test_dir = tempfile::tempdir().unwrap();
+        let total = MAX_CACHED_FILES + 5;
+        for i in 0..total {
+            let path = test_dir.path().join(format!("node{i}"));
+            std::fs::write(&path, format!("{i}\n")).unwrap();
+            assert_eq!(read_cached_u32(path.to_str().unwrap()), Some(i as u32));
+        }
+        let keys = cached_keys();
+        assert_eq!(keys.len(), MAX_CACHED_FILES);
+        // The 5 least recently used (the first 5 read) were closed.
+        for i in 0..5 {
+            let path = test_dir.path().join(format!("node{i}"));
+            assert!(!keys.contains(&path.to_str().unwrap().to_string()));
+        }
+        reset_file_cache();
+    }
+
+    #[test]
+    fn test_eviction_closes_least_recently_used() {
+        let _lock = reset_cache();
+        set_max_files(3);
+        let test_dir = tempfile::tempdir().unwrap();
+        let p = write_nodes(test_dir.path(), &["a", "b", "c", "d"]);
+
+        assert_eq!(read_cached_u32(&p[0]), Some(1));
+        assert_eq!(read_cached_u32(&p[1]), Some(2));
+        assert_eq!(read_cached_u32(&p[2]), Some(3));
+        // Use `a` again: `b` is now the least recently used.
+        assert_eq!(read_cached_u32(&p[0]), Some(1));
+        assert_eq!(read_cached_u32(&p[3]), Some(4));
+
+        let mut expected = vec![p[0].clone(), p[2].clone(), p[3].clone()];
+        expected.sort();
+        assert_eq!(cached_keys(), expected);
+    }
+
+    #[test]
+    fn test_reopen_after_eviction_reads_current_value() {
+        let _lock = reset_cache();
+        set_max_files(2);
+        let test_dir = tempfile::tempdir().unwrap();
+        let p = write_nodes(test_dir.path(), &["a", "b", "c"]);
+
+        assert_eq!(read_cached_u32(&p[0]), Some(1));
+        assert_eq!(read_cached_u32(&p[1]), Some(2));
+        assert_eq!(read_cached_u32(&p[2]), Some(3));
+        assert!(!cached_keys().contains(&p[0]));
+
+        std::fs::write(&p[0], "41\n").unwrap();
+        assert_eq!(read_cached_u32(&p[0]), Some(41));
+        assert!(cached_keys().contains(&p[0]));
+        // Re-opening `a` evicted `b`, the least recently used.
+        assert!(!cached_keys().contains(&p[1]));
+        assert_eq!(read_cached_u32(&p[1]), Some(2));
+    }
+
+    #[test]
+    fn test_negative_entries_purged_after_ttl_and_capped() {
+        let base = Instant::now();
+        let kind = std::io::ErrorKind::NotFound;
+        let mut map = NegativeMap::new();
+
+        insert_negative(&mut map, "/sys/old", kind, base, MAX_NEGATIVE_ENTRIES);
+        insert_negative(
+            &mut map,
+            "/sys/recent",
+            kind,
+            base + Duration::from_secs(3),
+            MAX_NEGATIVE_ENTRIES,
+        );
+        // 6 s after `old`, 3 s after `recent`: only `old` has expired.
+        insert_negative(
+            &mut map,
+            "/sys/new",
+            kind,
+            base + Duration::from_secs(6),
+            MAX_NEGATIVE_ENTRIES,
+        );
+        assert!(!map.contains_key("/sys/old"));
+        assert!(map.contains_key("/sys/recent"));
+        assert!(map.contains_key("/sys/new"));
+
+        // At the cap the oldest entry is dropped.
+        let mut map = NegativeMap::new();
+        for i in 0..4u64 {
+            let path = format!("/sys/missing{i}");
+            insert_negative(&mut map, &path, kind, base + Duration::from_millis(i), 3);
+        }
+        assert_eq!(map.len(), 3);
+        assert!(!map.contains_key("/sys/missing0"));
+        assert!(map.contains_key("/sys/missing3"));
+
+        // The real cap holds.
+        let mut map = NegativeMap::new();
+        for i in 0..(MAX_NEGATIVE_ENTRIES as u64 + 10) {
+            let path = format!("/sys/missing{i}");
+            insert_negative(
+                &mut map,
+                &path,
+                kind,
+                base + Duration::from_micros(i),
+                MAX_NEGATIVE_ENTRIES,
+            );
+        }
+        assert_eq!(map.len(), MAX_NEGATIVE_ENTRIES);
+    }
+
+    #[test]
+    fn test_scratch_buffer_shrinks_after_large_read() {
+        let _lock = reset_cache();
+        let test_dir = tempfile::tempdir().unwrap();
+        let proc_dir = test_dir.path().join("proc");
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        let file_path = proc_dir.join("big");
+        let big: Vec<u8> = (0..(1536 * 1024)).map(|i| b'a' + (i % 26) as u8).collect();
+        std::fs::write(&file_path, &big).unwrap();
+        let path_str = file_path.to_str().unwrap();
+
+        let scratch_capacity = || {
+            let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().unwrap().scratch.capacity()
+        };
+
+        for _ in 0..2 {
+            let same = read_cached_bytes_with(path_str, |b| b == big.as_slice()).unwrap();
+            assert!(same);
+            let cap = scratch_capacity();
+            assert!(cap <= SCRATCH_SHRINK_ABOVE, "scratch kept {cap} B");
+            assert!(cap >= SCRATCH_SHRINK_TO);
+        }
+
+        // A buffer below the threshold is kept as it is.
+        let small_path = proc_dir.join("small");
+        std::fs::write(&small_path, vec![b'x'; 200 * 1024]).unwrap();
+        let len = read_cached_bytes_with(small_path.to_str().unwrap(), |b| b.len()).unwrap();
+        assert_eq!(len, 200 * 1024);
+        assert!(scratch_capacity() >= 200 * 1024);
     }
 }
