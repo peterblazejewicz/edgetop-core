@@ -216,6 +216,7 @@ pub fn run_stream<P: EdgePlatform, W: Write, F: FnMut() -> bool>(
 
     let mut first_iteration = true;
     let mut tick_index = 0usize;
+    let mut json_buf = Vec::with_capacity(8192);
 
     loop {
         if should_terminate() {
@@ -228,6 +229,7 @@ pub fn run_stream<P: EdgePlatform, W: Write, F: FnMut() -> bool>(
             }
         }
 
+        let tick_section = crate::prof::section("tick");
         let now = Instant::now();
         let elapsed_ms = if first_iteration {
             opts.interval_ms.max(20) as f64
@@ -264,28 +266,40 @@ pub fn run_stream<P: EdgePlatform, W: Write, F: FnMut() -> bool>(
             .unwrap_or_default();
         let now_unix_ms = now_unix.as_millis() as u64;
 
-        let mut snapshot = platform.collect_snapshot(&ctx);
-        let curr_procs = platform.current_tracked_processes(&snapshot);
-        ctx.events = tracker.update(&curr_procs, now_unix_ms);
-        if !ctx.events.is_empty() {
-            platform.attach_events(&mut snapshot, std::mem::take(&mut ctx.events));
+        let mut snapshot = crate::prof::time("collect", || platform.collect_snapshot(&ctx));
+        {
+            let _s = crate::prof::section("events");
+            let curr_procs = platform.current_tracked_processes(&snapshot);
+            ctx.events = tracker.update(&curr_procs, now_unix_ms);
+            if !ctx.events.is_empty() {
+                platform.attach_events(&mut snapshot, std::mem::take(&mut ctx.events));
+            }
         }
 
         if opts.summary {
+            let _s = crate::prof::section("summary");
             let sample = platform.extract_summary_sample(&snapshot, opts.active_threshold_pct);
             accumulator.record_sample(&sample);
         }
 
-        if let Ok(json) = serde_json::to_string(&snapshot) {
-            let _ = writeln!(out, "{}", json);
-            let _ = out.flush();
+        {
+            let _s = crate::prof::section("emit");
+            json_buf.clear();
+            if serde_json::to_writer(&mut json_buf, &snapshot).is_ok() {
+                json_buf.push(b'\n');
+                let _ = out.write_all(&json_buf);
+                let _ = out.flush();
+            }
         }
+        drop(tick_section);
+        crate::prof::tick();
 
         first_iteration = false;
         tick_index += 1;
         next_tick.wait_and_advance();
     }
 
+    crate::prof::flush();
     accumulator
 }
 

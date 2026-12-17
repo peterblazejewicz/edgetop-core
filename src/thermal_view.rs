@@ -58,7 +58,7 @@ pub struct ThermalDisplayModel {
     /// Formatted fan readout for TUI: e.g. "2320 RPM" (or "{:4} RPM") or "Auto"
     pub tui_fan_str: String,
     /// Separate component strings for `--oneshot`:
-    /// - `oneshot_cpu_str`: "53.0C", "n/a (not elevated)", "n/a (<status>)", or "-"
+    /// - `oneshot_cpu_str`: "53.0C", "n/a (not elevated)", `"n/a (<status>)"`, or "-"
     /// - `oneshot_gpu_str`: "44.0C" when gpu_c is Some, "shared (SoC PKG)" when gpu_c is None
     ///   and primary_soc_c is Some on UnifiedComputeTile, or "-"
     /// - `oneshot_nvme_str`: "31.0C" or "-"
